@@ -106,3 +106,27 @@ def test_fsi2_biharmonic_fulljacobian_initialguess_restart_on_different_number_o
 
 def test_fsi2_biharmonic_fulljacobian_initialguess_starts_from_initial_state(output_dirs, tmp_path):
     check_start_from_initial_state(solve, MESH, ELEMENTS, output_dirs, tmp_path)
+
+
+def test_fsi2_biharmonic_fulljacobian_initialguess_approximate_jacobians(output_dirs):
+    # The Jacobian only changes the Newton steps, so all three converge to the same state. Leaving out
+    # the fluid ALE derivatives slows the contraction, and keeping those with respect to u on the
+    # interface gives back most of it: on this mesh, in the last step, the residual after the first
+    # Newton step is 1.9e-7 with the full Jacobian, 2.0e-7 with J0_interface and 6.2e-7 with J0.
+    tolerances = {"snes_rtol": 1e-11, "snes_atol": 1e-13}
+    qoi, log = run(solve, output_dirs, "full", 6, **tolerances)
+    after_first = {"full": log["residual"][log["it"] == 1]}
+    for jacobian in ["J0", "J0_interface"]:
+        qoi_approximate, log_approximate = run(solve, output_dirs, jacobian, 6, jacobian=jacobian, **tolerances)
+        for column in range(1, qoi.shape[1]):
+            np.testing.assert_allclose(
+                qoi_approximate[:, column], qoi[:, column], rtol=0, atol=1e-9 * np.abs(qoi[:, column]).max()
+            )
+        after_first[jacobian] = log_approximate["residual"][log_approximate["it"] == 1]
+    assert after_first["J0"][-1] > 2.0 * after_first["full"][-1]
+    assert after_first["J0_interface"][-1] < 0.5 * after_first["J0"][-1]
+
+
+def test_fsi2_biharmonic_fulljacobian_initialguess_rejects_unknown_jacobian(output_dirs):
+    with pytest.raises(ValueError, match="jacobian"):
+        run(solve, output_dirs, "unknown", 1, jacobian="approximate")

@@ -83,6 +83,7 @@ def solve(
     snes_atol=1.0e-7,
     snes_rtol=1.0e-12,
     snes_max_it=20,
+    jacobian="full",
 ):
     """Solve the FSI2 benchmark up to time ``T``, in ``round((T - t0) / dt_val)`` time
     steps, writing the initial state at ``t0`` as the first QoI row and, with
@@ -154,6 +155,21 @@ def solve(
     initial-guess hook of the SNES, which runs once per Newton solve, before the residual of the
     initial guess is evaluated. With ``False``, the solver is fsi2_biharmonic_fulljacobian.
 
+    ``jacobian`` chooses the Jacobian of the Newton steps, all factorized by MUMPS LU:
+
+    - ``"full"``, the default: the full Jacobian.
+    - ``"J0"``: without the fluid ALE derivatives, the derivatives of the fluid momentum and
+      continuity residuals with respect to u, on all u dofs. The derivative of the solid stress with
+      respect to u_S stays. Once the kinematic relation of the u_S rows holds, which it does from the
+      second Newton iterate on, and from the first with ``predict_displacements``, eliminating u_S
+      by it gives the Newton step of the approximate Jacobian J_0 of fsi2_biharmonic_mixed.
+    - ``"J0_interface"``: as ``"J0"``, but the derivatives with respect to u on the interface stay,
+      and only those with respect to the u dofs not supported on solid cells (u_I) are left out.
+      Eliminating u_S, the interface derivatives become derivatives with respect to v on the
+      interface, through u = u_old + dt * (theta * v + (1 - theta) * v_old).
+
+    The residual is the same for all three, so they converge to the same solution, at different rates.
+
     ``snes_atol``, ``snes_rtol`` and ``snes_max_it`` are the stopping tolerances of the SNES, for
     example a tight relative tolerance to follow the rate of the iterations over more of them.
 
@@ -163,6 +179,8 @@ def solve(
     test suite, which turns it off in tests/conftest.py, overflows the table and crashes.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
+    if jacobian not in ("full", "J0", "J0_interface"):
+        raise ValueError(f"jacobian must be 'full', 'J0' or 'J0_interface', not {jacobian!r}")
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
     if nu_s is None and lambda_s is None:
         nu_s = 0.4
@@ -350,7 +368,10 @@ def solve(
 
     # create residual form
 
-    def A_T(u, u_old, v, v_old):
+    # The fluid parts of the terms are split off, since the approximate Jacobians below leave out
+    # their derivatives with respect to u.
+
+    def A_T_fluid(u, u_old, v, v_old):
         F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
         J = ufl.det(F)
         F_old = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_old)
@@ -361,21 +382,39 @@ def solve(
 
         residual -= rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * ((u - u_old) / dt), dv) * dx_fluid
 
+        return residual
+
+    def A_T(u, u_old, v, v_old):
+        residual = A_T_fluid(u, u_old, v, v_old)
+
         residual += rho_s * ufl.inner((v - v_old) / dt, dv) * dx_solid
 
         return residual
 
-    def A_I(u, v, z):
+    def A_I_continuity(u, v):
         F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
         J = ufl.det(F)
 
+        return ufl.div(J * ufl.inv(F) * v) * dp * dx_fluid
+
+    def A_I(u, v, z):
         residual = ufl.inner(z, dz) * dx_fluid
         residual -= ufl.inner(ufl.grad(u), ufl.grad(dz)) * dx_fluid
 
         residual += ufl.inner(ufl.grad(z), ufl.grad(du)) * dx_fluid
         residual += dolfinx.fem.Constant(mesh, 0.0) * ufl.inner(u, du) * dx_fluid
 
-        residual += ufl.div(J * ufl.inv(F) * v) * dp * dx_fluid
+        residual += A_I_continuity(u, v)
+
+        return residual
+
+    def A_E_fluid(u, v):
+        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
+        J = ufl.det(F)
+
+        residual = rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * v, dv) * dx_fluid
+
+        residual += ufl.inner(J * Fluid.NS_velocity(u, v, nu_f, rho_f) * ufl.inv(F).T, ufl.grad(dv)) * dx_fluid
 
         return residual
 
@@ -383,9 +422,7 @@ def solve(
         F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
         J = ufl.det(F)
 
-        residual = rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * v, dv) * dx_fluid
-
-        residual += ufl.inner(J * Fluid.NS_velocity(u, v, nu_f, rho_f) * ufl.inv(F).T, ufl.grad(dv)) * dx_fluid
+        residual = A_E_fluid(u, v)
 
         # This one stays because the test function is dv, not du.
         residual += ufl.inner(J * Solid.STVK(u, lambda_s, mu_s) * ufl.inv(F).T, ufl.grad(dv)) * dx_solid
@@ -409,6 +446,10 @@ def solve(
     # Add in u_s with zero constants for correct sparsity patterns
     residual += dolfinx.fem.Constant(mesh, 0.0) * ufl.inner(u, du) * dx_solid
     residual += dolfinx.fem.Constant(mesh, 0.0) * ufl.inner(v, du) * dx_solid
+
+    # The fluid parts of the momentum and continuity residuals at the new time. Their derivatives with
+    # respect to u are the fluid ALE derivatives, which the approximate Jacobians leave out.
+    residual_fluid_v_p = A_T_fluid(u, u_old, v, v_old) + A_I_continuity(u, v) + A_P(u, p) + theta * A_E_fluid(u, v)
 
     # --------------------------------------------
 
@@ -548,6 +589,36 @@ def solve(
     bcs_rows = dolfinx.fem.bcs_by_block(dolfinx.fem.extract_function_spaces(res_post), bcs_post)
     bcs_cols = dolfinx.fem.bcs_by_block(dolfinx.fem.extract_function_spaces(jac_post, 1), bcs_post)
 
+    if jacobian != "full":
+        # The fluid ALE derivatives N, of the v and p rows with respect to u, in a matrix with the
+        # layout of J. The zero diagonal blocks give it the spaces of every block row and column.
+        # extract_blocks leaves out the trailing z block, which has no fluid momentum or continuity part.
+        residual_fluid_v, residual_fluid_p = ufl.extract_blocks(residual_fluid_v_p)[1:3]
+        trial_u = ufl.TrialFunction(U)
+        ale_ufl = [[None] * 4 for _ in range(4)]
+        ale_ufl[1][0] = ufl.derivative(cap_quadrature_degree(residual_fluid_v, max_quadrature_degree), u, trial_u)
+        ale_ufl[2][0] = ufl.derivative(cap_quadrature_degree(residual_fluid_p, max_quadrature_degree), u, trial_u)
+        for i, (test, space) in enumerate(zip([du, dv, dp, dz], [U, V, P, Z], strict=True)):
+            ale_ufl[i][i] = ufl.ZeroBaseForm((test, ufl.TrialFunction(space)))
+        ale_forms = dolfinx.fem.form(ale_ufl, entity_maps=entity_maps)
+        ale_mat = dolfinx.fem.petsc.create_matrix(ale_forms)
+
+        # The columns of N that the Jacobian leaves out: all u columns for J0, and for J0_interface
+        # only those of the u dofs not supported on solid cells (u_I), so that the derivatives with
+        # respect to u on the interface stay.
+        n_u_owned = U.dofmap.index_map.size_local * U.dofmap.index_map_bs
+        u_columns_left_out = np.ones(n_u_owned)
+        if jacobian == "J0_interface":
+            bs_u = U.dofmap.index_map_bs
+            solid_u_dofs = dolfinx.fem.locate_dofs_topological(
+                U, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["solid"]), remote=True
+            )
+            solid_u_dofs = (bs_u * solid_u_dofs[:, None] + np.arange(bs_u)).ravel()
+            u_columns_left_out[solid_u_dofs[solid_u_dofs < n_u_owned]] = 0.0
+        ale_columns_left_out = ale_mat.createVecRight()
+        ale_columns_left_out.set(0.0)
+        ale_columns_left_out.array_w[off_own[0] : off_own[0] + n_u_owned] = u_columns_left_out
+
     def pre_jacobian(x: PETSc.Vec, J: PETSc.Mat) -> None:
         pass
 
@@ -556,6 +627,15 @@ def solve(
 
         dolfinx.fem.petsc.assemble_matrix(J, jac_post, bcs=[u_s_bc, *bcs])
         J.assemble()
+
+        if jacobian != "full":
+            # J - N, with N restricted to the columns left out. The Dirichlet rows and columns of N
+            # are zero, as they are in J.
+            ale_mat.zeroEntries()
+            dolfinx.fem.petsc.assemble_matrix(ale_mat, ale_forms, bcs=bcs, diag=0.0)
+            ale_mat.assemble()
+            ale_mat.diagonalScale(R=ale_columns_left_out)
+            J.axpy(-1.0, ale_mat, PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN)
 
     def wrapped_jacobian(snes: PETSc.SNES, x: PETSc.Vec, J: PETSc.Mat, P: PETSc.Mat) -> None:
         pre_jacobian(x, J)
@@ -782,6 +862,12 @@ def solve(
             else "the previous step"
         )
         print(f"  Initial guess: {initial_guess}")
+        jacobian_description = {
+            "full": "full",
+            "J0": "without the fluid ALE derivatives",
+            "J0_interface": "without the fluid ALE derivatives with respect to u_I (those to u on the interface stay)",
+        }[jacobian]
+        print(f"  Jacobian: {jacobian_description}")
 
     for writer in writers:
         writer.close()
@@ -813,7 +899,8 @@ def solve(
                 ["$v$", "$p$", "$u_S$", "$z$", "$u_I$"],
             ),
         }
-        plot_matrix_blocks(J_mat, partitions, "Full Jacobian", matrix_blocks_dir(__file__), t)
+        title = {"full": "Full Jacobian", "J0": "Approximate Jacobian", "J0_interface": "Interface Jacobian"}[jacobian]
+        plot_matrix_blocks(J_mat, partitions, title, matrix_blocks_dir(__file__), t)
 
     # Destroying the MUMPS factorization is collective, so destroy it on all ranks here instead of leaving it
     # to garbage collection, which can run at different points on different ranks, such as after rank 0 has
@@ -823,6 +910,8 @@ def solve(
         scaled_lu.lu.destroy()
     if predict_displacements:
         mesh_motion.destroy()
+    if jacobian != "full":
+        ale_mat.destroy()
 
     return
 
