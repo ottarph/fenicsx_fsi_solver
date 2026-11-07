@@ -130,3 +130,10 @@ def test_fsi2_biharmonic_fulljacobian_initialguess_approximate_jacobians(output_
 def test_fsi2_biharmonic_fulljacobian_initialguess_rejects_unknown_jacobian(output_dirs):
     with pytest.raises(ValueError, match="jacobian"):
         run(solve, output_dirs, "unknown", 1, jacobian="approximate")
+
+
+def test_fsi2_biharmonic_fulljacobian_initialguess_snes_stol(output_dirs):
+    # With snes_stol = 1, every update is small enough relative to the solution, so each Newton solve
+    # stops after its first step.
+    _, log = run(solve, output_dirs, "stol", 2, snes_stol=1.0)
+    assert log["it"].max() == 1

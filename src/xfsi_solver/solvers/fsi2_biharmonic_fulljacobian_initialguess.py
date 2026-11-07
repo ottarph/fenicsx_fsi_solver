@@ -83,6 +83,7 @@ def solve(
     snes_atol=1.0e-7,
     snes_rtol=1.0e-12,
     snes_max_it=20,
+    snes_stol=None,
     jacobian="full",
 ):
     """Solve the FSI2 benchmark up to time ``T``, in ``round((T - t0) / dt_val)`` time
@@ -172,6 +173,9 @@ def solve(
 
     ``snes_atol``, ``snes_rtol`` and ``snes_max_it`` are the stopping tolerances of the SNES, for
     example a tight relative tolerance to follow the rate of the iterations over more of them.
+    ``snes_stol`` is the tolerance of PETSc's test on the norm of the Newton update relative to the
+    solution, by default PETSc's (1e-8). With 0, as fsi2_simplified sets it, the test is off, so a
+    linearly converging Newton iteration is not stopped by it before reaching the other tolerances.
 
     With ``snes_converged_reason_on=False``, the SNES does not print why each Newton solve stopped.
     Printing it makes PETSc keep a stdout viewer for the communicator of the mesh, in a table of
@@ -483,6 +487,7 @@ def solve(
             "snes_max_it": snes_max_it,
             "snes_atol": snes_atol,
             "snes_rtol": snes_rtol,
+            **({"snes_stol": snes_stol} if snes_stol is not None else {}),
             "snes_error_if_not_converged": False,
             "ksp_error_if_not_converged": False,
             # "snes_monitor": "ascii:output/logs/fsi2_biharmonic_fulljacobian_snes_log.txt",
