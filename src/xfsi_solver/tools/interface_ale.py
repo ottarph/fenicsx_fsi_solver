@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 """The interface ALE terms of the Jacobian of the solvers on the velocity and pressures only
-(fsi2_simplified, threeDfsi_simplified, fsi2_incompressible).
+(fsi2_simplified, threeDfsi_simplified, fsi2_incompressible), also used for the same approximate Jacobian
+in fsi2_harmonic_fulljacobian_initialguess, which has the displacement as an unknown.
 
 These solvers set the displacements from v after each linear solve: the solid displacement and the
 interface values of the fluid displacement u_f by the kinematic relation, u_f = u_f_old + dt * (theta * v
@@ -76,6 +77,9 @@ class InterfaceALE:
             of their effect on Newton's convergence, and the mass rows a third of their cost.
         block_spaces: the function spaces of the unknowns, (V, Q, ...), in the order of the blocks of a
             monolithic Jacobian, which ``add`` then takes. Not needed for a nest Jacobian.
+        v_block: the block of V in ``block_spaces``, with the momentum rows in that block and the mass
+            rows in the next, such as 1 for the blocks (U, V, Q) of a solver with the displacement as an
+            unknown. A nest Jacobian has V first.
     """
 
     def __init__(
@@ -95,8 +99,10 @@ class InterfaceALE:
         cell_tag: int = 1000,
         rows=ROWS,
         block_spaces=None,
+        v_block: int = 0,
     ):
         check_interface_ale_rows(rows)
+        self._v_block = v_block
         mesh = V.mesh
         comm = mesh.comm
         block_size = V.dofmap.index_map_bs
@@ -178,9 +184,10 @@ class InterfaceALE:
             if self._index_sets is None:
                 raise ValueError("Adding the interface ALE terms to a monolithic Jacobian needs block_spaces")
             bcs = [bc._cpp_object for bc in self._bcs]
-            columns = self._index_sets[0]
+            columns = self._index_sets[self._v_block]
             for i, form in self._forms:
-                block = J.getLocalSubMatrix(self._index_sets[i], columns)
+                rows = self._index_sets[self._v_block + i]
+                block = J.getLocalSubMatrix(rows, columns)
                 # Unrolled, with the dofs of each node one by one, as dolfinx assembles the blocks of a
                 # monolithic matrix
                 dolfinx.cpp.fem.petsc.assemble_matrix(
@@ -191,7 +198,7 @@ class InterfaceALE:
                     bcs,
                     True,
                 )
-                J.restoreLocalSubMatrix(self._index_sets[i], columns, block)
+                J.restoreLocalSubMatrix(rows, columns, block)
         J.assemble()
 
 

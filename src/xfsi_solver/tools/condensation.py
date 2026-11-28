@@ -382,21 +382,29 @@ def drop_ale_derivatives(nest_view: NestView, columns: tuple[str, ...] = DISPLAC
     and of the columns of ``columns``, so the pattern of J is kept. Collective. Returns the Frobenius norm of
     what was dropped relative to that of J.
     """
-    J = nest_view.mat
     index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+    rows = np.concatenate([index_sets[name].getIndices() for name in FLUID_ROWS])
+    cols = np.concatenate([index_sets[name].getIndices() for name in columns])
+    relative = zero_entries(nest_view.mat, rows, cols)
+    nest_view.update()
+    return relative
+
+
+def zero_entries(J: PETSc.Mat, rows: np.ndarray, cols: np.ndarray) -> float:
+    """Zero the entries of ``J`` in the rows ``rows`` and the columns ``cols``, global indices of the rows
+    and columns this rank owns, as J - D_r J D_c, with D_r and D_c their diagonal masks, so the pattern of J
+    is kept. Collective. Returns the Frobenius norm of what was zeroed relative to that of J."""
     start = J.getOwnershipRange()[0]
     row_mask, col_mask = J.createVecs()
-    for mask, names in ((row_mask, FLUID_ROWS), (col_mask, columns)):
+    for mask, indices in ((row_mask, rows), (col_mask, cols)):
         mask.set(0.0)
-        for name in names:
-            mask.array[index_sets[name].getIndices() - start] = 1.0
+        mask.array[np.asarray(indices) - start] = 1.0
     dropped = J.duplicate(copy=True)
     dropped.diagonalScale(L=row_mask, R=col_mask)
     norm_dropped, norm_J = dropped.norm(), J.norm()
     J.axpy(-1.0, dropped, structure=PETSc.Mat.Structure.SAME_NONZERO_PATTERN)
     for obj in (dropped, row_mask, col_mask):
         obj.destroy()
-    nest_view.update()
     return norm_dropped / norm_J
 
 
