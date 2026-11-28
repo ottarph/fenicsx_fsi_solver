@@ -59,6 +59,24 @@ def test_j_0_changes_the_newton_step(output_dirs):
     assert abs(first_contraction(j_0) / first_contraction(full) - 1.0) > 1e-3
 
 
+def second_contractions(records):
+    """The contraction from iteration 1 to 2 of each time step after the first."""
+    norms = [sum(r["residual"][g]["l2"] ** 2 for g in r["residual"]) ** 0.5 for r in records]
+    starts = [i for i, r in enumerate(records) if r["iteration"] == 0]
+    return np.array([norms[k + 2] / norms[k + 1] for k in starts[1:]])
+
+
+def test_traction_terms_restore_the_pressure_robustness(output_dirs):
+    """With an outlet pressure, J_0 lacks the derivative of the pressure's interface force through the
+    interface's motion, which the traction mode adds back. From rest at 20 kPa on this mesh, J_0's second
+    contraction is 7e-3 to 4e-2 and the traction mode's about 2e-4, as with interface ALE."""
+    kwargs = {"steps": 4, "outlet_pressure": 20000.0}
+    j_0 = run(output_dirs, "pressure_J_0", "J_0", light=True, **kwargs)
+    traction = run(output_dirs, "pressure_traction", "traction", light=True, **kwargs)
+    assert np.all(second_contractions(traction) < 0.1 * second_contractions(j_0))
+    assert len(traction) < len(j_0)
+
+
 @pytest.mark.parametrize("mode", ["interface_ale", "J_0"])
 def test_light_recorder_takes_the_same_steps(output_dirs, mode):
     """Without the diagnostics, the recorder still solves with the same Jacobian."""

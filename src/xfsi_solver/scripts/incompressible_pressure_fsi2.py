@@ -38,7 +38,12 @@ from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
 from xfsi_solver.solvers.fsi2_incompressible import solve
 
 # The keyword arguments of fsi2_incompressible.solve for each Jacobian
-MODES = {"J_0": {}, "interface_ale": {"interface_ale": True}, "full": {"interface_ale": True, "exact_jacobian": True}}
+MODES = {
+    "J_0": {},
+    "interface_ale": {"interface_ale": True},
+    "full": {"interface_ale": True, "exact_jacobian": True},
+    "traction": {"interface_pressure_traction_jacobian": True},
+}
 DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 
 

@@ -53,7 +53,7 @@ def test_unit_pressure_geometry_terms_cancel_at_the_interface(output_dirs):
     assert unit["sum"] < 1e-10 * unit["solid"]
 
 
-@pytest.mark.parametrize("mode", ["interface_ale", "full"])
+@pytest.mark.parametrize("mode", ["interface_ale", "full", "traction"])
 def test_fluid_ale_jacobians_converge_and_ignore_the_offset(output_dirs, mode):
     """With the fluid's derivative at the interface kept, the offset's geometric derivatives cancel, so
     the Jacobian does not depend on P0. The first residual of the shifted run holds the offset, which the

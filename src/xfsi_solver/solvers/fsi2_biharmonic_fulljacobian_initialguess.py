@@ -362,7 +362,13 @@ def solve(
     Jacobian. J - C is the Jacobian J_0 of fsi2_simplified, which neglects them; it keeps the solid
     stress derivative, which shares the block (v, u_int) with C. It also has "momentum_terms", a
     ``TermVectors`` that assembles the terms of the momentum equation as vectors in the layout of
-    the residual, to compare their sizes at the interface. "u_int_coordinates" holds the reference
+    the residual, to compare their sizes at the interface. "pressure_traction" is a
+    ``FluidALEDerivative`` with the one term "pressure traction": the derivative with respect to u of
+    the fluid pressure's traction on the interface, -p cof(F(u)) N . dv on the fluid side, with N the
+    outward normal from the fluid, in the rows of v. By the Piola identity this is the boundary part of
+    the pressure term, so it is the derivative of the pressure's force on the interface through the
+    interface's motion, which ``interface_pressure_traction_jacobian`` adds to the Jacobian of
+    fsi2_simplified. "u_int_coordinates" holds the reference
     coordinates of the owned interface dofs of u, in the order of the rows of the group u_int, one
     point per dof.
 
@@ -786,6 +792,18 @@ def solve(
                     forms[i][0] = dolfinx.fem.form(derivative, entity_maps=entity_maps)
             fluid_ale_forms[name] = forms
         nest_data["fluid_ale"] = FluidALEDerivative(fluid_ale_forms, bcs_post)
+
+        # The pressure's traction on the interface, from the fluid side; FacetNormal is the outward normal of
+        # the fluid cell of each facet of ds_interface_fluid.
+        normal = ufl.FacetNormal(mesh)
+        cofactor = ufl.cofac(ufl.Identity(mesh.geometry.dim) + ufl.grad(u))
+        traction = ufl.inner(-p * cofactor * normal, dv) * ds_interface_fluid
+        traction = cap_quadrature_degree(traction, max_quadrature_degree)
+        traction_forms = [[diagonal[i] if i == j else None for j in range(4)] for i in range(4)]
+        traction_forms[1][0] = dolfinx.fem.form(
+            ufl.derivative(traction, u, ufl.TrialFunction(U)), entity_maps=entity_maps
+        )
+        nest_data["pressure_traction"] = FluidALEDerivative({"pressure traction": traction_forms}, bcs_post)
 
         zero_rows = [dolfinx.fem.form(ufl.ZeroBaseForm((test,))) for test in (du, dv, dp, dz)]
         momentum_forms = {}

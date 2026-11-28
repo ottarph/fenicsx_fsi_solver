@@ -23,7 +23,10 @@ The ``jacobian_callback`` here, ``InterfaceRecorder``, records at every Newton i
 With ``mode`` "full", Newton solves with the Jacobian. With "J_0", it solves with J - C, the Jacobian
 of fsi2_simplified (with the solid stress derivative kept, and the biharmonic mesh motion), and with
 "interface_ale", with J - C[:, u_f], which keeps the derivative with respect to the interface
-displacement, as ``fsi2_simplified(interface_ale=True)`` does.
+displacement, as ``fsi2_simplified(interface_ale=True)`` does. With "traction", it solves with J - C + T,
+where T is the derivative of the fluid pressure's traction on the interface, -p cof(F(u)) N . dv, with
+respect to u: J_0 with the derivative of the pressure's interface force through the interface's motion,
+as ``fsi2_simplified(interface_pressure_traction_jacobian=True)`` has it.
 
     mpirun -n 8 python -m xfsi_solver.scripts.interface_fsi2_biharmonic --mode J_0 \\
         --initial-state-dir output/snapshots/fsi2_simplified/t16.0000 --steps 100 \\
@@ -39,7 +42,7 @@ from petsc4py import PETSc
 
 from xfsi_solver.solvers.fsi2_biharmonic_fulljacobian_initialguess import solve
 
-MODES = ("full", "interface_ale", "J_0")
+MODES = ("full", "interface_ale", "J_0", "traction")
 ROW_GROUPS = ("v_int", "v_other", "p")
 COLUMN_GROUPS = ("u_int", "u_f")
 SUBSET = PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN
@@ -136,6 +139,10 @@ class InterfaceRecorder:
 
         if self.mode == "J_0":
             J.axpy(-1.0, total, structure=SUBSET)
+        elif self.mode == "traction":
+            J.axpy(-1.0, total, structure=SUBSET)
+            traction = nest_view.data["pressure_traction"].assemble()["pressure traction"]
+            J.axpy(1.0, traction, structure=SUBSET)
         elif self.mode == "interface_ale":
             masked = total.duplicate(copy=True)
             masked.diagonalScale(R=self.masks["u_f"])
