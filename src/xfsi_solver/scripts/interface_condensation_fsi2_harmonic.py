@@ -28,6 +28,13 @@ between the fluid rows and the solid velocity columns, as the mesh motion extend
 fluid. For each approximation the script reports what it leaves out of the exact Jacobian, and the
 blocks of each term of C.
 
+With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
+the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
+solid does not carry the extra load, but whose Jacobian differs from that at the solution only by P_s
+times the derivatives of the pressure terms at a unit pressure. This isolates the effect of the mean
+pressure, while ``--outlet-pressure`` applied at once in one step also leaves a pressure gradient of the
+same order, from the solid's compression.
+
 With ``condense_solid=False``, the Jacobian has the solid stress derivative in (v, u_s) and (v, u_i), and
 only it is plotted.
 
@@ -136,8 +143,10 @@ class Analysis:
     """The ``jacobian_callback``: does nothing in the Newton iterations, and analyses the Jacobian in the
     call after the solve, which ``plot_matrices`` makes at the final state, when the SNES has converged."""
 
-    def __init__(self, out_dir: Path, condense_solid: bool, plot: bool = True):
+    def __init__(self, out_dir: Path, condense_solid: bool, plot: bool = True, pressure_shift: float = 0.0):
         self.out_dir = Path(out_dir)
+        self.pressure_shift = pressure_shift
+        self.shifted = False
         self.condense_solid = condense_solid
         self.plot = plot
         self.result = None
@@ -145,6 +154,17 @@ class Analysis:
 
     def __call__(self, snes: PETSc.SNES, nest_view: NestView) -> None:
         if snes.getConvergedReason() <= 0:
+            return
+        if self.pressure_shift != 0.0 and not self.shifted:
+            # Shift the pressure of the solution and assemble the Jacobian there, which calls this again.
+            self.shifted = True
+            x = snes.getSolution()
+            p_is = nest_view.index_sets[nest_view.names.index("p")]
+            p = x.getSubVector(p_is)
+            p.shift(self.pressure_shift)
+            x.restoreSubVector(p_is, p)
+            J, P, _ = snes.getJacobian()
+            snes.computeJacobian(x, J, P)
             return
         groups = {name: _owned(nest_view, members) for name, members in GROUPS.items()}
         result = {"iteration": snes.getIterationNumber(), "condense_solid": self.condense_solid}
@@ -357,7 +377,7 @@ def run(args) -> None:
     if comm.rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
     comm.barrier()
-    analysis = Analysis(out_dir, args.condense_solid, plot=not args.no_plots)
+    analysis = Analysis(out_dir, args.condense_solid, plot=not args.no_plots, pressure_shift=args.pressure_shift)
     # The time of the state after the step, for the plot titles
     analysis.time = args.t0 + args.dt
     solve(
@@ -383,6 +403,7 @@ def run(args) -> None:
             "dt": args.dt,
             "t": args.t0 + args.dt,
             "outlet_pressure": args.outlet_pressure,
+            "pressure_shift": args.pressure_shift,
             **analysis.result,
         }
         (out_dir / "analysis.json").write_text(json.dumps(result, indent=1))
@@ -434,10 +455,13 @@ def summarize(directories, out_dir: Path) -> None:
     import matplotlib.pyplot as plt
 
     results = [json.loads((Path(d) / "analysis.json").read_text()) for d in directories]
-    results = sorted((r for r in results if r["condense_solid"]), key=lambda r: r["outlet_pressure"])
+    results = [r for r in results if r["condense_solid"]]
+    for r in results:
+        r["mean_pressure"] = r["outlet_pressure"] + r.get("pressure_shift", 0.0)
+    results = sorted(results, key=lambda r: r["mean_pressure"])
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    pressures = np.array([r["outlet_pressure"] for r in results]) / 1e3
+    pressures = np.array([r["mean_pressure"] for r in results]) / 1e3
     colors = {"J_0": "#c2410c", "traction": "#2563eb", "interface_ale": "#059669"}
     names = {"J_0": "$J_0$", "traction": "$J_0$ + traction", "interface_ale": "interface ALE"}
 
@@ -466,7 +490,7 @@ def summarize(directories, out_dir: Path) -> None:
         ax.set_xscale("log")
         ax.set_yticks(y, term_names)
         ax.invert_yaxis()
-        ax.set_title(f"$P_0$ = {r['outlet_pressure'] / 1e3:g} kPa")
+        ax.set_title(f"$P_0$ = {r['mean_pressure'] / 1e3:g} kPa")
         ax.set_xlabel("Frobenius norm")
         ax.grid(True, axis="x", which="both", alpha=0.3)
     axes[0][0].legend(title="(rows, columns)")
@@ -483,6 +507,7 @@ def main():
     parser.add_argument("--t0", type=float, default=16.0, help="the time of the initial state, for the titles")
     parser.add_argument("--dt", type=float, default=0.0025)
     parser.add_argument("--outlet-pressure", type=float, default=0.0)
+    parser.add_argument("--pressure-shift", type=float, default=0.0)
     parser.add_argument("--no-condense-solid", dest="condense_solid", action="store_false")
     parser.add_argument("--no-plots", action="store_true")
     parser.add_argument("--out-dir", required=True)
