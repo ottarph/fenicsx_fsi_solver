@@ -8,8 +8,11 @@ from petsc4py import PETSc
 
 from xfsi_solver.fsi.forms import FSIForms
 from xfsi_solver.tools.interface_pressure_traction import (
+    check_interface_mass_flux_jacobian,
     check_interface_pressure_traction_jacobian,
     cofactor,
+    interface_mass_flux_description,
+    interface_mass_flux_form,
     interface_pressure_traction_description,
     interface_pressure_traction_form,
     jacobian_blocks,
@@ -197,3 +200,93 @@ def test_under_integrated_terms_are_zero_where_u_f_holds_the_kinematic_relation(
     scale = assemble_vector(one_side).norm()
     for degree in (0, 1, 2):
         assert assemble_vector(traction(state, degree)).norm() < 1e-13 * scale
+
+
+@pytest.mark.parametrize("interface_ale, rows", [(False, ()), (False, ("mass",)), (True, ("momentum",))])
+def test_mass_flux_accepted(interface_ale, rows):
+    check_interface_mass_flux_jacobian(True, interface_ale, rows)
+    check_interface_mass_flux_jacobian(False, interface_ale, rows)
+
+
+@pytest.mark.parametrize("enabled", [None, "mass", 1])
+def test_mass_flux_other_values_rejected(enabled):
+    with pytest.raises(ValueError, match="interface_mass_flux_jacobian must be True or False"):
+        check_interface_mass_flux_jacobian(enabled, interface_ale=False)
+
+
+@pytest.mark.parametrize("rows", [("mass",), ("momentum", "mass")])
+def test_mass_flux_rejected_with_interface_ale_in_the_mass_rows(rows):
+    check_interface_mass_flux_jacobian(False, True, rows)
+    with pytest.raises(ValueError, match="does not go with interface_ale in the mass rows"):
+        check_interface_mass_flux_jacobian(True, True, rows)
+
+
+def test_mass_flux_description():
+    assert interface_mass_flux_description(False) == "off"
+    assert interface_mass_flux_description(True).startswith("on, ")
+
+
+def mass_flux(state, quadrature_degree=None):
+    s, forms = state, state["forms"]
+    return interface_mass_flux_form(
+        forms.dp, forms.dt, forms.theta, s["v"], s["v_old"], s["u_f"], s["u_f_old"], s["ds"], quadrature_degree
+    )
+
+
+def test_mass_flux_terms_are_zero_where_u_f_holds_the_kinematic_relation(state):
+    s = state
+    forms, n = s["forms"], ufl.FacetNormal(s["u_f"].function_space.mesh)
+    one_side = forms.dp * ufl.inner(s["v"], cofactor(s["u_f"]) * n) * s["ds"]
+    scale = assemble_vector(one_side).norm()
+    assert scale > 1e-3
+    for degree in (None, 0, 2):
+        assert assemble_vector(mass_flux(state, degree)).norm() < 1e-13 * scale
+
+
+def test_jacobian_holds_the_derivative_of_the_mass_flux_through_the_interface_motion(state):
+    # The (p, v) block gets the derivative of the flux dp v . cof(F(u_f)) N with respect to v through the
+    # interface's motion, u_f moving by theta * dt * w; cof(F) is linear in grad(u_f) in 2d, so a central
+    # difference gives it to round-off. The (v, *) blocks are unchanged.
+    s = state
+    forms, v, p = s["forms"], s["v"], s["p"]
+    residuals = [
+        ufl.inner(v, forms.dv) * ufl.dx - p * ufl.div(forms.dv) * ufl.dx,
+        ufl.div(v) * forms.dp * ufl.dx,
+    ]
+    with_terms = jacobian_blocks(residuals, [v, p], mass_flux=mass_flux(state))
+    without = jacobian_blocks(residuals, [v, p])
+
+    def assemble(form):
+        matrix = dolfinx.fem.petsc.assemble_matrix(dolfinx.fem.form(form))
+        matrix.assemble()
+        return matrix
+
+    for j in range(2):
+        unchanged = assemble(with_terms[0][j])
+        unchanged.axpy(-1.0, assemble(without[0][j]))
+        assert unchanged.norm() == 0.0
+    matrix = assemble(with_terms[1][0])
+    matrix.axpy(-1.0, assemble(without[1][0]))
+    w = dolfinx.fem.Function(v.function_space)
+    w.interpolate(lambda x: np.stack([np.cos(x[0] + 2 * x[1]), x[0] ** 2 - x[1]]))
+    derivative = matrix.createVecLeft()
+    matrix.mult(w.x.petsc_vec, derivative)
+
+    u = dolfinx.fem.Function(v.function_space)
+    n = ufl.FacetNormal(v.function_space.mesh)
+    flux = forms.dp * ufl.inner(v, cofactor(u) * n) * s["ds"]
+    eps = 1.0e-3
+    fluxes = []
+    for sign in (1.0, -1.0):
+        u.x.array[:] = s["u_f"].x.array + sign * eps * THETA * DT * w.x.array
+        fluxes.append(assemble_vector(flux))
+    difference = (fluxes[0] - fluxes[1]) / (2 * eps)
+
+    assert derivative.norm() > 0.0
+    assert (derivative - difference).norm() < 1e-10 * derivative.norm()
+
+
+def test_mass_flux_needs_a_mass_block(state):
+    v, forms = state["v"], state["forms"]
+    with pytest.raises(ValueError, match="mass_flux needs a second"):
+        jacobian_blocks([ufl.inner(v, forms.dv) * ufl.dx], [v], mass_flux=mass_flux(state))

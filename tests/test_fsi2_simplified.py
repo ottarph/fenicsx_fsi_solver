@@ -723,12 +723,41 @@ def test_fsi2_simplified_interface_pressure_traction_jacobian_converges_to_the_s
     np.testing.assert_allclose(run("pressure_traction", True), run("J_0", False), rtol=1e-6, atol=0)
 
 
+@pytest.mark.parametrize("interface_ale", [False, True], ids=["J_0", "interface_ale_momentum"])
+def test_fsi2_simplified_interface_mass_flux_jacobian_converges_to_the_same_state(output_dirs, interface_ale):
+    # The interface mass flux terms only change the Jacobian, so the converged QoIs are those without them, also
+    # next to the pressure traction terms, or to the interface ALE terms in the momentum rows.
+    dt_val = 0.0025
+    converged = {"snes_atol": 1e-12, "ksp_atol": 1e-14}
+
+    def run(name, mass_flux):
+        qoi_path = output_dirs["qoi"] / f"{name}.txt"
+        solve(
+            mesh_path=MESH,
+            T=3 * dt_val,
+            dt_val=dt_val,
+            output_path=str(output_dirs["pv"] / f"{name}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            solver_options=DEFAULT_DIRECT_SOLVER_OPTIONS | converged,
+            max_quadrature_degree=5,
+            interface_ale=interface_ale,
+            interface_ale_rows=("momentum",),
+            interface_pressure_traction_jacobian=not interface_ale,
+            interface_mass_flux_jacobian=mass_flux,
+        )
+        return np.loadtxt(qoi_path, ndmin=2)
+
+    np.testing.assert_allclose(run("mass_flux", True), run("without", False), rtol=1e-6, atol=0)
+
+
 @pytest.mark.parametrize(
     "kwargs, match",
     [
         ({"interface_pressure_traction_jacobian": "pressure"}, "interface_pressure_traction_jacobian must be"),
         ({"interface_pressure_traction_jacobian": True, "interface_ale": True}, "does not go with interface_ale"),
         ({"interface_pressure_traction_quadrature_degree": 1.5}, "interface_pressure_traction_quadrature_degree"),
+        ({"interface_mass_flux_jacobian": "mass"}, "interface_mass_flux_jacobian must be"),
+        ({"interface_mass_flux_jacobian": True, "interface_ale": True}, "does not go with interface_ale in the mass"),
     ],
 )
 def test_fsi2_simplified_rejects_invalid_interface_pressure_traction_jacobian(output_dirs, kwargs, match):
