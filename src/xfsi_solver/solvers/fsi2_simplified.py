@@ -10,7 +10,6 @@ import dolfinx.fem.forms
 import dolfinx.fem.petsc
 import numpy as np
 import ufl
-import ufl.algorithms
 from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 from petsc4py import PETSc
@@ -26,6 +25,13 @@ from xfsi_solver.scripts.plot_qois import plot_run_qois
 from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
+from xfsi_solver.tools.interface_ale import InterfaceALE, check_interface_ale_rows, interface_ale_description
+from xfsi_solver.tools.interface_pressure_traction import (
+    check_interface_pressure_traction_jacobian,
+    interface_pressure_traction_description,
+    interface_pressure_traction_form,
+    jacobian_blocks,
+)
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, solid_material_coefficients, theta_value
 from xfsi_solver.tools.qoi import (
@@ -38,7 +44,7 @@ from xfsi_solver.tools.qoi import (
     init_qoi_file,
     point_value,
 )
-from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
+from xfsi_solver.tools.quadrature import fix_quadrature_degree, quadrature_description
 from xfsi_solver.tools.rigid_body_modes import rigid_body_modes
 from xfsi_solver.tools.submesh import SubmeshComposite, all_cells
 from xfsi_solver.tools.vtkhdf import VTKHDFWriter
@@ -98,6 +104,10 @@ def solve(
     skip_dirichlet_lifting=True,
     snes_converged_reason_on=True,
     interface_ale=False,
+    interface_ale_quadrature_degree=None,
+    interface_ale_rows=("momentum", "mass"),
+    interface_pressure_traction_jacobian=False,
+    interface_pressure_traction_quadrature_degree=None,
 ):
     """Solve the FSI2 benchmark with Newton's method on the velocity and pressure only.
 
@@ -183,10 +193,13 @@ def solve(
     after ``T`` raises ``ValueError``, and a new run removes the snapshots of an earlier run in
     ``snapshot_dir``, while a restart keeps those up to the step it resumes from.
 
-    If ``max_quadrature_degree`` is given, the quadrature degree of the residual, and so of its
-    Jacobian, and of the drag and lift is capped at it: integrals for which UFL estimates a higher
-    degree are integrated inexactly at that degree, and the others keep their estimate. With the
-    default None, every integral keeps the degree UFL estimates. The other arguments are those of
+    If ``max_quadrature_degree`` is given, the quadrature degree of the residual and of the drag and
+    lift is capped at it: integrals for which UFL estimates a higher degree are integrated inexactly
+    at that degree, and the others keep their estimate. With the default None, every integral of the
+    residual keeps the degree UFL estimates for it. The Jacobian, and the interface ALE terms, are
+    integrated with the quadrature of the residual, so that they are its exact derivatives (by
+    ``xfsi_solver.tools.quadrature.fix_quadrature_degree``); UFL alone would estimate higher degrees
+    for most of them. The other arguments are those of
     ``fsi2_biharmonic_mixed.solve``, where ``newton_log_path`` has the blocks v and p.
 
     Returns the statistics of the time steps of this run, the same on every rank: the wall time of the
@@ -216,11 +229,37 @@ def solve(
     C the derivative of the residual with respect to u_f and K the map from v to the interface dofs of
     u_f, at the same nodes. The derivatives through the interior of the fluid mesh, which the mesh
     motion moves with the interface, are still left out. The added entries couple dofs that share a
-    cell, so they fit the pattern of the Jacobian. Only with a fieldsplit ``solver_options``, whose
-    Jacobian is a nest matrix. Each assembly of the Jacobian then also assembles C, on the fluid cells
-    with a dof on the interface only, since only these fill the columns of C that K takes.
+    cell, so they fit the pattern of the Jacobian. They are added to the blocks of a nest Jacobian, so
+    with ``interface_ale`` the Jacobian is a nest matrix with any ``solver_options``; a direct solver
+    such as MUMPS LU factorizes the nest as it is. Each assembly of the Jacobian then also assembles C,
+    on the fluid cells with a dof on the interface only, since only these fill the columns of C that K
+    takes. With ``interface_ale_quadrature_degree``, C is integrated with that quadrature degree instead
+    of that of the residual, which makes it an approximation of the derivative, cheaper to assemble at a
+    low degree.
+    ``interface_ale_rows`` selects the rows that get the terms: ``"momentum"``, those of the (v, v) block,
+    and ``"mass"``, those of the (p, v) block, by default both. On FSI2 the momentum rows gave nearly all of
+    their effect on Newton's convergence.
+
+    With ``interface_pressure_traction_jacobian=True``, the Jacobian also holds the derivative of the fluid
+    pressure's force on the interface with respect to the interface's motion, through the geometric factor
+    cof(F) N of the traction, by ``xfsi_solver.tools.interface_pressure_traction``: the form the Jacobian is
+    derived from gets dt * theta * (-p) (cof(F(u_interface)) - cof(F(u_f))) N . dv on the fluid side of the
+    interface, with u_interface = u_f_old + dt * (theta * v + (1 - theta) * v_old). This is zero, since u_f
+    holds that value on the interface, but its derivative with respect to v is not. The residual is
+    unchanged, so the solution is that of J_0. It is a lighter alternative to ``interface_ale``: with a mean
+    fluid pressure on FSI2, it kept Newton's convergence close to that at zero pressure, where J_0 alone
+    slows down and stalls, at the cost of one integral over the interface facets, with any
+    ``solver_options`` and matrix type. The interface ALE terms already hold this derivative, so the two do
+    not go together. With ``interface_pressure_traction_quadrature_degree``, the terms are integrated with
+    that quadrature degree instead of the degree UFL estimates for them, capped at
+    ``max_quadrature_degree``, which makes their derivative an approximation, cheaper to assemble at a low
+    degree.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
+    check_interface_ale_rows(interface_ale_rows)
+    check_interface_pressure_traction_jacobian(
+        interface_pressure_traction_jacobian, interface_ale, interface_pressure_traction_quadrature_degree
+    )
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
     if nu_s is None and lambda_s is None:
         nu_s = 0.4
@@ -522,10 +561,26 @@ def solve(
 
     residual_blocks = ufl.extract_blocks(residual)
 
-    # Cap the quadrature degree before taking derivatives, so that the Jacobian blocks keep it.
-    residual_blocks = [cap_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
+    # Set the quadrature degree before taking derivatives, so that the Jacobian blocks and the interface
+    # ALE terms are integrated with the quadrature of the residual.
+    residual_blocks = [fix_quadrature_degree(form, max_quadrature_degree) for form in residual_blocks]
 
-    jacobian = dolfinx.fem.forms.derivative_block(residual_blocks, (v, p))
+    # The interface pressure traction terms change only the Jacobian, so they are not in the residual.
+    traction = None
+    if interface_pressure_traction_jacobian:
+        traction = interface_pressure_traction_form(
+            forms.dv,
+            forms.dt,
+            forms.theta,
+            v,
+            v_old,
+            p,
+            u_f,
+            u_f_old,
+            ds_interface_fluid,
+            interface_pressure_traction_quadrature_degree,
+        )
+    jacobian = jacobian_blocks(residual_blocks, (v, p), traction, max_quadrature_degree)
 
     # --------------------------------------------
 
@@ -533,7 +588,8 @@ def solve(
     # residual -= rho_f * nu_f * ufl.inner(ufl.grad(v).T * n, dv) * ds(PHYSICAL_MARKERS["outflow"])
 
     # The fieldsplit preconditioner takes the (v, v) and (p, p) blocks of the Jacobian, which a nest
-    # matrix holds as separate matrices. MUMPS also works on nest matrices.
+    # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS
+    # also works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
@@ -542,7 +598,7 @@ def solve(
         bcs=bcs,
         petsc_options_prefix="solver_",
         entity_maps=entity_maps,
-        kind="nest" if use_fieldsplit else None,
+        kind="nest" if use_fieldsplit or interface_ale else None,
         petsc_options=solver_options
         if snes_converged_reason_on
         else {key: value for key, value in solver_options.items() if key != "snes_converged_reason"},
@@ -658,7 +714,7 @@ def solve(
             return
         fem_jacobian(snes, x, J, P, *jac_args, **jac_kargs)
         if interface_ale:
-            add_interface_ale(J)
+            interface_ale_terms.add(J)
         jacobian_state["assembled"] = True
         jacobian_state["num_assemblies"] += 1
 
@@ -729,76 +785,21 @@ def solve(
     interface_v = (block_size_u * v_dof_of_u_f[fluid_movable_dofs][:, None] + np.arange(block_size_u)).ravel()
 
     if interface_ale:
-        if not use_fieldsplit:
-            raise ValueError("interface_ale needs a fieldsplit solver_options, whose Jacobian is a nest matrix")
-        # C, the derivatives of the momentum and mass residuals with respect to u_f, assembled only on the
-        # fluid cells with a dof on the interface: K takes only the interface columns of C, and only these
-        # cells fill them. The cells are found from the dofs of v on the interface, owned or ghost, which
-        # remote=True finds also where the rank holds the interface only at a vertex.
-        interface_nodes = dolfinx.fem.locate_dofs_topological(
-            V, mesh.topology.dim - 1, facet_tags.find(PHYSICAL_MARKERS["solid_fluid_interface"]), remote=True
+        interface_ale_terms = InterfaceALE(
+            residual_blocks,
+            u_f,
+            V,
+            cell_tags,
+            facet_tags,
+            PHYSICAL_MARKERS["ALE_fluid"],
+            PHYSICAL_MARKERS["solid_fluid_interface"],
+            entity_maps,
+            bcs,
+            theta_val,
+            dt_val,
+            quadrature_degree=interface_ale_quadrature_degree,
+            rows=interface_ale_rows,
         )
-        on_interface = np.zeros(V.dofmap.index_map.size_local + V.dofmap.index_map.num_ghosts, dtype=bool)
-        on_interface[interface_nodes] = True
-        fluid_parent_cells_all = cell_tags.find(PHYSICAL_MARKERS["ALE_fluid"])
-        ale_cells = np.sort(fluid_parent_cells_all[on_interface[V.dofmap.list[fluid_parent_cells_all]].any(axis=1)])
-        ale_cell_tag = 1000
-        ale_cell_tags = dolfinx.mesh.meshtags(
-            mesh, mesh.topology.dim, ale_cells.astype(np.int32), np.full(len(ale_cells), ale_cell_tag, dtype=np.int32)
-        )
-
-        def on_interface_cells(form: ufl.Form) -> ufl.Form:
-            """``form``, a derivative of the residual with respect to u_f, integrated over ale_cells only."""
-            # Expanding the derivatives drops the integrals that do not depend on u_f, those of the solid.
-            integrals = ufl.algorithms.expand_derivatives(form).integrals()
-            if any(i.integral_type() != "cell" or i.subdomain_id() != PHYSICAL_MARKERS["ALE_fluid"] for i in integrals):
-                raise ValueError("The derivatives with respect to u_f should only have fluid cell integrals")
-            return ufl.Form([i.reconstruct(subdomain_id=ale_cell_tag, subdomain_data=ale_cell_tags) for i in integrals])
-
-        du_f = ufl.TrialFunction(U_f)
-        ale_forms = [
-            dolfinx.fem.form(on_interface_cells(ufl.derivative(residual_blocks[i], u_f, du_f)), entity_maps=entity_maps)
-            for i in (0, 1)
-        ]
-        ale_matrices = [dolfinx.fem.petsc.create_matrix(form) for form in ale_forms]
-        # The v dofs with Dirichlet conditions, whose rows and columns of the Jacobian stay as they are.
-        v_free = dolfinx.fem.Function(V)
-        v_free.x.array[:] = 1.0
-        for bc in bcs:
-            v_free.x.array[bc.dof_indices()[0]] = 0.0
-        # K: each owned interface dof of u_f to the dof of v at the same node, times theta * dt, without the
-        # Dirichlet dofs of v.
-        num_owned_u_f = U_f.dofmap.index_map.size_local * block_size_u
-        owned = (interface_u_f < num_owned_u_f) & (v_free.x.array[interface_v] == 1.0)
-        rows, cols = interface_u_f[owned], interface_v[owned]
-        order = np.argsort(rows)
-        rows, cols = rows[order], cols[order]
-        cols_global = (
-            block_size_u * V.dofmap.index_map.local_to_global((cols // block_size_u).astype(np.int32))
-            + cols % block_size_u
-        ).astype(PETSc.IntType)
-        indptr = np.zeros(num_owned_u_f + 1, dtype=PETSc.IntType)
-        np.add.at(indptr, rows + 1, 1)
-        indptr = np.cumsum(indptr).astype(PETSc.IntType)
-        K_interface = PETSc.Mat().createAIJ(
-            ((num_owned_u_f, None), (num_v, None)),
-            csr=(indptr, cols_global, np.full(len(cols_global), theta_val * dt_val)),
-            comm=comm,
-        )
-
-        def add_interface_ale(J: PETSc.Mat) -> None:
-            """Add theta * dt * C K to the (v, v) and (p, v) blocks of the nest Jacobian J, with the rows of
-            the Dirichlet dofs of v left out."""
-            for i, (form, C) in enumerate(zip(ale_forms, ale_matrices, strict=True)):
-                C.zeroEntries()
-                dolfinx.fem.petsc.assemble_matrix(C, form)
-                C.assemble()
-                CK = C.matMult(K_interface)
-                if i == 0:
-                    CK.diagonalScale(L=v_free.x.petsc_vec)
-                J.getNestSubMatrix(i, 0).axpy(1.0, CK, structure=PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN)
-                CK.destroy()
-            J.assemble()
 
     def update_displacements() -> None:
         """Set u_s and the interface values of u_f from v by the kinematic relation, node by node, and u_f
@@ -869,8 +870,9 @@ def solve(
 
     first_step = step
     num_newton_iterations = 0
+    num_linear_iterations = 0
     # Newton iterations and Jacobian assemblies of each time step of this run
-    iterations_per_step, assemblies_per_step = [], []
+    iterations_per_step, assemblies_per_step, linear_iterations_per_step = [], [], []
     J_solid_per_step, J_fluid_per_step = [], []
     start = timer()
     while step < num_steps:
@@ -882,15 +884,17 @@ def solve(
         u_s_old.x.array[:] = u_s.x.array[:]
         u_f_old.x.array[:] = u_f.x.array[:]
 
-        PETSc.Sys.Print(f"\n\n{t = :.3f}")
+        PETSc.Sys.Print(f"\n{t = :.3f}")
 
         if newton_log_path is not None:
             newton_log.start_step(t)
         num_assemblies_before = jacobian_state["num_assemblies"]
         problem.solve()
         num_newton_iterations += solver.getIterationNumber()
+        num_linear_iterations += solver.getLinearSolveIterations()
         iterations_per_step.append(solver.getIterationNumber())
         assemblies_per_step.append(jacobian_state["num_assemblies"] - num_assemblies_before)
+        linear_iterations_per_step.append(solver.getLinearSolveIterations())
         check_converged(problem, f"t = {t:.4f}", writers=writers, ksp_check=None)
 
         step += 1
@@ -943,13 +947,21 @@ def solve(
         dirichlet_description = "skipped, since every Newton iterate holds the values exactly"
     else:
         dirichlet_description = "in every residual evaluation (dolfinx's assemble_residual)"
+    ale_description = interface_ale_description(interface_ale, interface_ale_quadrature_degree, interface_ale_rows)
+    traction_description = interface_pressure_traction_description(
+        interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
+    )
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
         print(f"Time per step: {(end - start) / max(step - first_step, 1):.3f} s")
+        if use_fieldsplit and num_newton_iterations > 0:
+            print(f"Linear iterations per solve: {num_linear_iterations / num_newton_iterations:.1f}")
         print(
             "\nSolver setup:\n"
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
+            f"  Interface ALE: {ale_description}\n"
+            f"  Interface pressure traction Jacobian: {traction_description}\n"
             f"  Solid material: {solid_description}\n"
             f"  Range of J = det(F) over the time steps: {J_description}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
@@ -980,6 +992,7 @@ def solve(
         "num_assemblies": jacobian_state["num_assemblies"],
         "iterations_per_step": iterations_per_step,
         "assemblies_per_step": assemblies_per_step,
+        "linear_iterations_per_step": linear_iterations_per_step,
         "J_solid_per_step": J_solid_per_step,
         "J_fluid_per_step": J_fluid_per_step,
     }
@@ -1012,11 +1025,18 @@ def main():
     output_every = None
     gamma_reassemble = 0.05  # Default 0.05.
     max_quadrature_degree = 5  # Default None, no cap. 6 gives the same QoIs, 20% faster.
+    interface_ale = True  # Jacobian blocks of dv, dp rows wrt. u_f applied on the interface dofs
+    interface_ale_quadrature_degree = 2  # Fast, but accurate enough for robustness
+    interface_ale_rows = ("momentum",)
+    # A lighter alternative to interface_ale, for the pressure robustness only; not with interface_ale
+    interface_pressure_traction_jacobian = False
+    interface_pressure_traction_quadrature_degree = None  # Default None, the estimate, capped
     solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
     requires_v_sub_IS = False
-    # solver_options = MUMPS_ON_SOLID
-    # requires_v_sub_IS = True
+    solver_options = MUMPS_ON_SOLID
+    # solver_options = MUMPS_ON_SOLID | {"ksp_converged_reason_view_cancel": None}
+    requires_v_sub_IS = True
     initial_state_dir = args.initial_state_dir
     restart = args.restart
     # restart = True
@@ -1039,6 +1059,11 @@ def main():
         output_every=output_every,
         gamma_reassemble=gamma_reassemble,  # Default 0.05.
         max_quadrature_degree=max_quadrature_degree,  # Default None, no cap. 6 gives the same QoIs, 20% faster.
+        interface_ale=interface_ale,
+        interface_ale_quadrature_degree=interface_ale_quadrature_degree,
+        interface_ale_rows=interface_ale_rows,
+        interface_pressure_traction_jacobian=interface_pressure_traction_jacobian,
+        interface_pressure_traction_quadrature_degree=interface_pressure_traction_quadrature_degree,
         solver_options=solver_options,
         requires_v_sub_IS=requires_v_sub_IS,
         restart=restart,

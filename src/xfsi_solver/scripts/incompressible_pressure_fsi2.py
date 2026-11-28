@@ -37,7 +37,8 @@ from petsc4py import PETSc
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
 from xfsi_solver.solvers.fsi2_incompressible import solve
 
-MODES = {"J_0": None, "interface_ale": "interface", "full": "full"}
+# The keyword arguments of fsi2_incompressible.solve for each Jacobian
+MODES = {"J_0": {}, "interface_ale": {"interface_ale": True}, "full": {"interface_ale": True, "exact_jacobian": True}}
 DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 
 
@@ -156,7 +157,7 @@ def main():
         gamma_reassemble=None,
         outlet_pressure=args.outlet_pressure,
         outlet_pressure_ramp=args.outlet_pressure_ramp,
-        fluid_ale_jacobian=MODES[args.mode],
+        **MODES[args.mode],
         jacobian_callback=recorder,
     )
     recorder.write_state(f"{stem}_state_rank{MPI.COMM_WORLD.rank}.npz")

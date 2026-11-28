@@ -61,6 +61,66 @@ def test_threeDfsi_simplified_iterative_solve_matches_direct(output_dirs):
 
 
 @pytest.mark.slow
+def test_threeDfsi_simplified_interface_ale_converges_to_the_same_state(output_dirs):
+    # The interface ALE terms only change the Jacobian, so the converged QoIs are those without them: with
+    # MUMPS LU, which then factorizes a nest Jacobian, and with the fieldsplit, here with the terms
+    # integrated at quadrature degree 2.
+    dt_val = 0.004
+    converged = {"snes_atol": 1e-12, "ksp_atol": 1e-14}
+
+    def run(name, solver_options, **kwargs):
+        qoi_path = output_dirs["qoi"] / f"{name}.txt"
+        solve(
+            mesh_path=MESH,
+            T=2 * dt_val,
+            dt_val=dt_val,
+            output_path=str(output_dirs["pv"] / f"{name}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            solver_options=solver_options | converged,
+            **kwargs,
+        )
+        return np.loadtxt(qoi_path, ndmin=2)
+
+    J_0 = run("J_0", DEFAULT_DIRECT_SOLVER_OPTIONS)
+    direct = run("ale_direct", DEFAULT_DIRECT_SOLVER_OPTIONS, interface_ale=True)
+    iterative = run(
+        "ale_iterative", DEFAULT_ITERATIVE_SOLVER_OPTIONS, interface_ale=True, interface_ale_quadrature_degree=2
+    )
+    assert J_0.shape == direct.shape == iterative.shape == (3, NUM_COLUMNS)
+    np.testing.assert_allclose(direct, J_0, rtol=1e-6, atol=0)
+    # B_y is about 200 times smaller than B_x and B_z, so the iterative solve's residual differences show in
+    # it relative to its own size: 1.1e-15 in -7.6e-10 at the first step. atol is 1e-6 of the largest
+    # displacement of B, and far below the drag, lift and det(F).
+    np.testing.assert_allclose(iterative, J_0, rtol=1e-6, atol=1e-6 * np.abs(J_0[:, 3:6]).max())
+
+
+@pytest.mark.slow
+def test_threeDfsi_simplified_interface_pressure_traction_jacobian_converges_to_the_same_state(output_dirs):
+    # The interface pressure traction terms only change the Jacobian, so the converged QoIs are those without them,
+    # with MUMPS LU on the assembled Jacobian.
+    dt_val = 0.004
+    converged = {"snes_atol": 1e-12, "ksp_atol": 1e-14}
+
+    def run(name, interface_pressure_traction_jacobian):
+        qoi_path = output_dirs["qoi"] / f"{name}.txt"
+        solve(
+            mesh_path=MESH,
+            T=2 * dt_val,
+            dt_val=dt_val,
+            output_path=str(output_dirs["pv"] / f"{name}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            solver_options=DEFAULT_DIRECT_SOLVER_OPTIONS | converged,
+            interface_pressure_traction_jacobian=interface_pressure_traction_jacobian,
+        )
+        return np.loadtxt(qoi_path, ndmin=2)
+
+    J_0 = run("J_0", False)
+    traction = run("pressure_traction", True)
+    assert J_0.shape == traction.shape == (3, NUM_COLUMNS)
+    np.testing.assert_allclose(traction, J_0, rtol=1e-6, atol=0)
+
+
+@pytest.mark.slow
 def test_threeDfsi_simplified_prediction_options(output_dirs):
     # The default run predicts the displacements, here without Jacobian reuse, so it assembles in
     # every Newton iteration. The other starts from the previous step as it is, with the default
@@ -230,6 +290,10 @@ def test_threeDfsi_simplified_mooney_rivlin_3_matches_svk_at_small_strain(output
         ({"solid_material": "mooney_rivlin_3", "mooney_rivlin_3": {"C10": 0.0, "C01": 1e6}}, "needs mooney_rivlin_3"),
         ({"solid_material": "mooney_rivlin_3", "mooney_rivlin_3": {"C10": 0.0, "C01": 1e6, "C11": -1.0}}, "C11"),
         ({"mooney_rivlin_3": {"C10": 0.0, "C01": 1e6, "C11": 0.0}}, "but solid_material is"),
+        ({"interface_ale": True, "interface_ale_rows": ("pressure",)}, "interface_ale_rows"),
+        ({"interface_pressure_traction_jacobian": "pressure"}, "interface_pressure_traction_jacobian must be"),
+        ({"interface_pressure_traction_jacobian": True, "interface_ale": True}, "does not go with interface_ale"),
+        ({"interface_pressure_traction_quadrature_degree": -1}, "interface_pressure_traction_quadrature_degree"),
     ],
     ids=[
         "theta_shift",
@@ -242,6 +306,10 @@ def test_threeDfsi_simplified_mooney_rivlin_3_matches_svk_at_small_strain(output
         "missing_C11",
         "negative_C11",
         "coefficients_without_material",
+        "interface_ale_rows",
+        "interface_pressure_traction_value",
+        "interface_pressure_traction_with_ale",
+        "interface_pressure_traction_quadrature_degree",
     ],
 )
 def test_threeDfsi_simplified_rejects_invalid_options(output_dirs, kwargs, match):

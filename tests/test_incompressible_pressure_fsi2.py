@@ -26,7 +26,7 @@ def run(output_dirs, name, mode="J_0", outlet_pressure=0.0, steps=3, sample_step
         solver_options=solver_options(mode, snes_rtol=1e-10, snes_max_it=30, snes_atol=1e-13),
         gamma_reassemble=None,
         outlet_pressure=outlet_pressure,
-        fluid_ale_jacobian=MODES[mode],
+        **MODES[mode],
         jacobian_callback=recorder,
     )
     state = {name: recorder.data["functions"][name].x.array.copy() for name in ("v", "p", "p_S", "u_s")}
