@@ -465,35 +465,65 @@ def summarize(directories, out_dir: Path) -> None:
     colors = {"J_0": "#c2410c", "traction": "#2563eb", "interface_ale": "#059669"}
     names = {"J_0": "$J_0$", "traction": "$J_0$ + traction", "interface_ale": "interface ALE"}
 
-    fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
-    for ax, (key, label) in zip(axes, (("v,v", "(v, v) block"), ("p,v", "(p, v) block")), strict=True):
+    xlabel = (
+        "mean pressure shift (kPa)" if any(r.get("pressure_shift", 0.0) for r in results) else "outlet pressure (kPa)"
+    )
+    styles = {"J_0": "o-", "traction": "s--", "interface_ale": "^-"}
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+    for name in APPROXIMATIONS:
+        axes[0].plot(
+            pressures, [r["contraction"][name] for r in results], styles[name], color=colors[name], label=names[name]
+        )
+    axes[0].set_title(r"Newton contraction factor $\rho(I - J_{approx}^{-1} J)$")
+    for ax, (key, label) in zip(axes[1:], (("v,v", "(v, v) block"), ("p,v", "(p, v) block")), strict=True):
         for name in APPROXIMATIONS:
             values = [r["missing_from_exact"][name][key]["norm"] / r["exact_vp"]["norm"] for r in results]
-            ax.plot(pressures, values, "o-", color=colors[name], label=names[name])
-        ax.set_yscale("log")
-        ax.set_xlabel("outlet pressure $P_0$ (kPa)")
+            ax.plot(pressures, values, styles[name], color=colors[name], label=names[name])
         ax.set_title(f"Left out of the exact Jacobian, {label}")
+        ax.set_ylabel(r"$\|S_{exact} - S\|_F \,/\, \|S_{exact}\|_F$")
+    for ax in axes:
+        ax.set_yscale("log")
+        ax.set_xlabel(xlabel)
         ax.grid(True, which="both", alpha=0.3)
-    axes[0].set_ylabel(r"$\|S_{exact} - S\|_F \,/\, \|S_{exact}\|_F$")
     axes[0].legend()
+    axes[2].text(
+        0.02,
+        0.02,
+        "the traction terms leave the mass rows as $J_0$ does",
+        transform=axes[2].transAxes,
+        fontsize="small",
+    )
     fig.tight_layout()
     fig.savefig(out_dir / "left_out_against_pressure.png", dpi=200)
     plt.close(fig)
 
-    term_names = list(results[0]["terms"])
-    fig, axes = plt.subplots(1, len(results), figsize=(4.5 * len(results), 4.5), sharey=True, squeeze=False)
-    for ax, r in zip(axes[0], results, strict=True):
-        y = np.arange(len(term_names))
-        for k, (key, color) in enumerate((("v,u_i", "#2563eb"), ("v,u_f", "#93c5fd"), ("p,u_i", "#c2410c"))):
-            values = [max(r["terms"][n][key], 1e-12) for n in term_names]
-            ax.barh(y + (k - 1) * 0.27, values, height=0.27, color=color, label=key.replace("u_i", "u_i"))
-        ax.set_xscale("log")
-        ax.set_yticks(y, term_names)
-        ax.invert_yaxis()
-        ax.set_title(f"$P_0$ = {r['mean_pressure'] / 1e3:g} kPa")
-        ax.set_xlabel("Frobenius norm")
-        ax.grid(True, axis="x", which="both", alpha=0.3)
-    axes[0][0].legend(title="(rows, columns)")
+    # The blocks of the terms of C against the pressure: the momentum terms in the rows of v, the mass term
+    # in those of p, in the columns of u_i and of u_f.
+    term_colors = {
+        "fluid inertia": "#9ca3af",
+        "mesh transport": "#7c3aed",
+        "fluid convection": "#d97706",
+        "fluid viscous": "#0891b2",
+        "pressure": "#c2410c",
+        "pressure traction T": "#2563eb",
+        "pressure - T": "#16a34a",
+        "mass": "#111827",
+    }
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), sharey=True)
+    for ax, column in zip(axes, ("u_i", "u_f"), strict=True):
+        for name, color in term_colors.items():
+            row = "p" if name == "mass" else "v"
+            values = np.array([r["terms"][name][f"{row},{column}"] for r in results])
+            if values.max() < 1e-10:
+                continue
+            style = "--" if name in ("pressure traction T", "mass") else "-"
+            ax.plot(pressures, values, style, marker="o", ms=3, color=color, label=f"{name} ({row} rows)")
+        ax.set_yscale("log")
+        ax.set_xlabel(xlabel)
+        ax.set_title(f"Fluid ALE derivative C by term, columns of ${column}$")
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0].set_ylabel("Frobenius norm of the block")
+    axes[0].legend(fontsize="small")
     fig.tight_layout()
     fig.savefig(out_dir / "fluid_ale_terms.png", dpi=200)
     plt.close(fig)
