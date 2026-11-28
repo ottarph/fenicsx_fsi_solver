@@ -27,10 +27,7 @@ from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, lo
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.interface_ale import InterfaceALE, check_interface_ale_rows, interface_ale_description
 from xfsi_solver.tools.interface_pressure_traction import (
-    check_interface_mass_flux_jacobian,
     check_interface_pressure_traction_jacobian,
-    interface_mass_flux_description,
-    interface_mass_flux_form,
     interface_pressure_traction_description,
     interface_pressure_traction_form,
     jacobian_blocks,
@@ -111,7 +108,6 @@ def solve(
     interface_ale_rows=("momentum", "mass"),
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
-    interface_mass_flux_jacobian=False,
 ):
     """Solve the FSI2 benchmark with Newton's method on the velocity and pressure only.
 
@@ -258,25 +254,12 @@ def solve(
     that quadrature degree instead of the degree UFL estimates for them, capped at
     ``max_quadrature_degree``, which makes their derivative an approximation, cheaper to assemble at a low
     degree.
-
-    With ``interface_mass_flux_jacobian=True``, the Jacobian also holds the derivative of the mass equation's
-    flux of v through the interface with respect to the interface's motion, by the same device: the mass row
-    of the form the Jacobian is derived from gets dp v . (cof(F(u_interface)) - cof(F(u_f))) N on the fluid
-    side of the interface, which is zero, with a derivative with respect to v that is not. The residual is
-    unchanged. It goes with ``interface_pressure_traction_jacobian`` and with ``interface_ale`` in the
-    momentum rows only, since the interface ALE terms of the mass rows already hold this derivative. The
-    terms are integrated with ``interface_pressure_traction_quadrature_degree`` too.
-    On FSI2 it made Newton slower: in 40 steps from t = 16 with fresh Jacobians, 5.00 Newton iterations per
-    step with the pressure traction terms against 4.56 without it, and 4.59 with interface ALE in the momentum
-    rows against 4.00 without it. The terms leave out the derivative of the volume term the integration by
-    parts leaves, which apparently cancels much of theirs, so they are kept as an experiment, off by default.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
     check_interface_pressure_traction_jacobian(
         interface_pressure_traction_jacobian, interface_ale, interface_pressure_traction_quadrature_degree
     )
-    check_interface_mass_flux_jacobian(interface_mass_flux_jacobian, interface_ale, interface_ale_rows)
     theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
     if nu_s is None and lambda_s is None:
         nu_s = 0.4
@@ -597,21 +580,7 @@ def solve(
             ds_interface_fluid,
             interface_pressure_traction_quadrature_degree,
         )
-    # The interface mass flux terms, the same for the mass rows
-    mass_flux = None
-    if interface_mass_flux_jacobian:
-        mass_flux = interface_mass_flux_form(
-            forms.dp,
-            forms.dt,
-            forms.theta,
-            v,
-            v_old,
-            u_f,
-            u_f_old,
-            ds_interface_fluid,
-            interface_pressure_traction_quadrature_degree,
-        )
-    jacobian = jacobian_blocks(residual_blocks, (v, p), traction, max_quadrature_degree, mass_flux)
+    jacobian = jacobian_blocks(residual_blocks, (v, p), traction, max_quadrature_degree)
 
     # --------------------------------------------
 
@@ -982,7 +951,6 @@ def solve(
     traction_description = interface_pressure_traction_description(
         interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
     )
-    mass_flux_description = interface_mass_flux_description(interface_mass_flux_jacobian)
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -994,7 +962,6 @@ def solve(
             f"  Quadrature degree: {quadrature_description(max_quadrature_degree)}\n"
             f"  Interface ALE: {ale_description}\n"
             f"  Interface pressure traction Jacobian: {traction_description}\n"
-            f"  Interface mass flux Jacobian: {mass_flux_description}\n"
             f"  Solid material: {solid_description}\n"
             f"  Range of J = det(F) over the time steps: {J_description}\n"
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
@@ -1064,8 +1031,6 @@ def main():
     # A lighter alternative to interface_ale, for the pressure robustness only; not with interface_ale
     interface_pressure_traction_jacobian = False
     interface_pressure_traction_quadrature_degree = None  # Default None, the estimate, capped
-    # The derivative of the mass equation's interface flux; not with interface_ale in the mass rows
-    interface_mass_flux_jacobian = False
     solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
     requires_v_sub_IS = False
@@ -1099,7 +1064,6 @@ def main():
         interface_ale_rows=interface_ale_rows,
         interface_pressure_traction_jacobian=interface_pressure_traction_jacobian,
         interface_pressure_traction_quadrature_degree=interface_pressure_traction_quadrature_degree,
-        interface_mass_flux_jacobian=interface_mass_flux_jacobian,
         solver_options=solver_options,
         requires_v_sub_IS=requires_v_sub_IS,
         restart=restart,
