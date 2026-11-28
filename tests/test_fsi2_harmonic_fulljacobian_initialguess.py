@@ -1,19 +1,24 @@
 import numpy as np
 import pytest
 from newton_log_helpers import check_solver_newton_log
+from petsc4py import PETSc
 from restart_helpers import check_restart_reproduces_continuous_run, check_start_from_initial_state
 
 from xfsi_solver.solvers import fsi2_harmonic_fulljacobian
 from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import NEST_GROUPS, solve
 from xfsi_solver.tools.condensation import (
+    J_0_jacobian_hook,
     check_condensation,
     condense_schur,
     condense_solid_exact,
     condense_u_s,
     count_nonzeros,
     drop_ale_derivatives,
+    interface_ale_jacobian_hook,
     use_schur_solve,
+    zero_entries,
 )
+from xfsi_solver.tools.matrix_nest import NestView
 from xfsi_solver.tools.newton_log import read_newton_log
 
 MESH = "data/meshes/fsi2/mesh_sec_coarse.xdmf"
@@ -214,3 +219,158 @@ def test_fsi2_harmonic_fulljacobian_initialguess_starts_from_initial_state(outpu
     check_start_from_initial_state(
         solve, MESH, ELEMENTS, output_dirs, tmp_path, solve_kwargs={"move_reference_domain": True}
     )
+
+
+DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
+
+
+def copy_nest_view(nest_view, mat):
+    """A ``NestView`` of ``mat``, a matrix in the layout of the Jacobian of ``nest_view``, with its groups."""
+    groups = [index_set.getIndices() for index_set in nest_view.index_sets]
+    return NestView(mat, groups, list(nest_view.names), nest_view.data)
+
+
+def j_0_of(nest_view):
+    """A copy of the Jacobian with the (v, p) x (u_s, u_int, u_f) entries zeroed: J_0."""
+    J_0 = nest_view.mat.duplicate(copy=True)
+    index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+    rows = np.concatenate([index_sets[name].getIndices() for name in ("v", "p")])
+    cols = np.concatenate([index_sets[name].getIndices() for name in ("u_s", "u_int", "u_f")])
+    zero_entries(J_0, rows, cols)
+    return J_0
+
+
+def relative_difference(a, b):
+    difference = a.duplicate(copy=True)
+    difference.axpy(-1.0, b, structure=DIFFERENT)
+    result = difference.norm() / b.norm()
+    difference.destroy()
+    return result
+
+
+def test_fsi2_harmonic_fulljacobian_initialguess_fluid_ale_terms_and_the_condensations(output_dirs):
+    # With the solid condensed in UFL, the (v, p) x u blocks are the fluid ALE derivative C alone, which
+    # "fluid_ale" assembles term by term. The interface ALE terms are the columns of u_int of the
+    # Jacobian moved to those of v by the kinematic relation: the Jacobian of the exact condensation of
+    # u_s and u_int (condense_solid_exact) once the u_f columns of (v, p) are dropped. The same holds for
+    # the interface pressure traction terms and the pressure's traction T in the columns of u_int. With
+    # an outlet pressure, so that the pressure terms are large.
+    checks = []
+
+    def callback(snes, nest_view):
+        C = nest_view.data["fluid_ale"].assemble()
+        if C["pressure"].norm() == 0.0:  # at rest, in the first iteration
+            return
+        J = nest_view.mat
+        J_0 = j_0_of(nest_view)
+        displacement_part = J.duplicate(copy=True)
+        displacement_part.axpy(-1.0, J_0, structure=DIFFERENT)
+        total = None
+        for matrix in C.values():
+            if total is None:
+                total = matrix.duplicate(copy=True)
+            else:
+                total.axpy(1.0, matrix, structure=DIFFERENT)
+        fluid_ale_error = relative_difference(displacement_part, total)
+
+        # The interface ALE terms against the exact condensation of u_s and u_int with (v, p) x u_f dropped
+        index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+        interface = J.duplicate(copy=True)
+        rows = np.concatenate([index_sets[name].getIndices() for name in ("v", "p")])
+        zero_entries(interface, rows, index_sets["u_f"].getIndices())
+        _, S_blocks, made, _ = condense_solid_exact(copy_nest_view(nest_view, interface))
+        ported = J_0.duplicate(copy=True)
+        nest_view.data["interface_ale"].add(ported)
+        ported_view = copy_nest_view(nest_view, ported)
+        rest = ["v", "p", "u_f"]
+        ale_errors = [
+            relative_difference(ported_view.block(r, c), S_blocks[rest.index(r)][rest.index(c)])
+            for r, c in (("v", "v"), ("p", "v"))
+        ]
+
+        # The interface pressure traction terms against the exact condensation of J_0 + T
+        T = nest_view.data["pressure_traction"].assemble()["pressure traction"]
+        T_v = nest_view.data["pressure_traction_v"].assemble()["pressure traction"]
+        with_T = J_0.duplicate(copy=True)
+        with_T.axpy(1.0, T, structure=DIFFERENT)
+        _, T_blocks, T_made, _ = condense_solid_exact(copy_nest_view(nest_view, with_T))
+        with_T_v = J_0.duplicate(copy=True)
+        with_T_v.axpy(1.0, T_v, structure=DIFFERENT)
+        traction_error = relative_difference(copy_nest_view(nest_view, with_T_v).block("v", "v"), T_blocks[0][0])
+        checks.append((fluid_ale_error, ale_errors, traction_error, T.norm(), T_v.norm()))
+        for obj in (J_0, displacement_part, total, interface, ported, with_T, with_T_v, *made, *T_made):
+            obj.destroy()
+
+    run(output_dirs, "terms", 3, condense_solid=True, outlet_pressure=1.0e4, jacobian_callback=callback)
+    assert len(checks) > 0
+    for fluid_ale_error, ale_errors, traction_error, T_norm, T_v_norm in checks:
+        assert fluid_ale_error < 1e-12
+        assert max(ale_errors) < 1e-12
+        assert traction_error < 1e-12
+        assert T_norm > 0.0 and T_v_norm > 0.0
+
+
+def test_fsi2_harmonic_fulljacobian_initialguess_interface_ale_option_takes_the_hook_steps(output_dirs):
+    # The interface ALE terms are the condensed form of the Jacobian of interface_ale_jacobian_hook, and
+    # the kinematic relation holds from the prediction on, so the Newton steps are the same up to
+    # round-off, also with only the momentum rows against dropping (p, u_int) as well.
+    for rows, hook in ((("momentum", "mass"), interface_ale_jacobian_hook), (("momentum",), None)):
+        if hook is None:
+
+            def hook(snes, nest_view):
+                drop_ale_derivatives(nest_view, ("u_f",))
+                index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+                zero_entries(nest_view.mat, index_sets["p"].getIndices(), index_sets["u_int"].getIndices())
+                nest_view.update()
+
+        name = "_".join(rows)
+        common = {"condense_solid": True, "outlet_pressure": 1.0e4, "snes_atol": 1e-10, "snes_stol": 0.0}
+        qoi_hook, log_hook = run(output_dirs, f"hook_{name}", 3, jacobian_callback=hook, **common)
+        qoi_option, log_option = run(
+            output_dirs, f"option_{name}", 3, interface_ale=True, interface_ale_rows=rows, **common
+        )
+        assert np.array_equal(log_option["it"], log_hook["it"])
+        np.testing.assert_allclose(log_option["residual"], log_hook["residual"], rtol=1e-6, atol=1e-13)
+        for column in range(1, qoi_hook.shape[1]):
+            np.testing.assert_allclose(
+                qoi_option[:, column], qoi_hook[:, column], rtol=0, atol=1e-10 * np.abs(qoi_hook[:, column]).max()
+            )
+
+
+def test_fsi2_harmonic_fulljacobian_initialguess_interface_pressure_traction_converges_to_the_same_state(output_dirs):
+    # The terms change only the Jacobian, so Newton converges to the state of the full Jacobian, and with
+    # a large outlet pressure in fewer iterations than with J_0.
+    common = {"condense_solid": True, "outlet_pressure": 1.0e5}
+    qoi, _ = run(output_dirs, "full", 3, **common)
+    _, log_J_0 = run(output_dirs, "J_0", 3, jacobian_callback=J_0_jacobian_hook, **common)
+    qoi_traction, log = run(output_dirs, "traction", 3, interface_pressure_traction_jacobian=True, **common)
+    for column in range(1, qoi.shape[1]):
+        np.testing.assert_allclose(
+            qoi_traction[:, column], qoi[:, column], rtol=0, atol=1e-5 * np.abs(qoi[:, column]).max()
+        )
+    assert len(log) < len(log_J_0)
+
+
+def test_fsi2_harmonic_fulljacobian_initialguess_outlet_pressure_shifts_the_pressure(output_dirs):
+    # Two steps from rest, where the inflow has barely started: the pressure is the outlet pressure, at
+    # the start of the second step, the state of the first (the Jacobian is called at each iterate before
+    # its step). The solid is made nearly rigid, since the jump of the pressure would compress the elastic
+    # beam, and the fluid that follows it would carry a pressure gradient of the size of the jump.
+    pressures = []
+
+    def callback(snes, nest_view):
+        index_set = nest_view.index_sets[nest_view.names.index("p")]
+        p = snes.getSolution().getSubVector(index_set)
+        pressures.append((p.min()[1], p.max()[1]))
+        snes.getSolution().restoreSubVector(index_set, p)
+
+    run(output_dirs, "outlet", 2, outlet_pressure=1.0e4, mu_s=5.0e10, jacobian_callback=callback)
+    low, high = pressures[-1]
+    assert 0.99e4 < low <= high < 1.01e4
+
+
+def test_fsi2_harmonic_fulljacobian_initialguess_interface_options_are_checked(output_dirs):
+    with pytest.raises(ValueError, match="condense_solid"):
+        run(output_dirs, "no_condense", 1, interface_ale=True)
+    with pytest.raises(ValueError, match="does not go with"):
+        run(output_dirs, "both", 1, condense_solid=True, interface_ale=True, interface_pressure_traction_jacobian=True)
