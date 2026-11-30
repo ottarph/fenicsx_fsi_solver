@@ -43,9 +43,10 @@ only it is plotted.
 
 The results go to ``--out-dir``: ``analysis.json`` with the block norms, nonzeros and the differences,
 and a spy plot and a block norm plot of each matrix (``plot_matrix_blocks``). Before either, the entries of
-each matrix at most ``DROP_RTOL`` times its largest are removed from it (``drop_small_entries``): round-off
-where terms cancel, such as the derivative of the interface traction with respect to the interior mesh, and
-the explicit zeros of the assembled pattern; ``analysis.json`` counts them under "removed_entries". The
+each matrix at most ``DROP_RTOL`` times the largest entry of the Jacobian are removed from it
+(``drop_small_entries``): round-off where terms cancel, such as the derivative of the interface traction
+with respect to the interior mesh, and the explicit zeros of the assembled pattern; ``analysis.json``
+counts them under "removed_entries". The
 matrices are gathered on rank 0, and the spy plots order the dofs within each group as the ranks number
 them, so run it on one rank for readable spy plots. The exact Schur complement of mesh_sec takes about a
 minute and 3 GB.
@@ -77,20 +78,23 @@ from xfsi_solver.tools.condensation import (
     condense_solid_in_layout,
     count_nonzeros,
     drop_small_entries,
+    largest_entry,
     zero_entries,
 )
 from xfsi_solver.tools.matrix_nest import NestView
 
 DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
-#: Entries at most this times the largest of their matrix are removed from it before it is measured or
-#: plotted: round-off where terms cancel, and the explicit zeros of the assembled pattern.
+#: Entries at most this times the largest entry of the Jacobian are removed from every matrix before it is
+#: measured or plotted: round-off where terms cancel, and the explicit zeros of the assembled pattern. One
+#: scale for all, so that an entry two matrices share is kept or removed in both, and their difference is
+#: free of it.
 DROP_RTOL = 1e-14
 
 
-def _filtered(mat: PETSc.Mat, removed: dict, name: str) -> PETSc.Mat:
-    """``mat`` without its near-zero entries (``drop_small_entries``), destroying ``mat``; the number of
-    entries removed goes to ``removed[name]``."""
-    result, removed[name] = drop_small_entries(mat, DROP_RTOL)
+def _filtered(mat: PETSc.Mat, removed: dict, name: str, scale: float) -> PETSc.Mat:
+    """``mat`` without its entries at most ``DROP_RTOL`` times ``scale`` (``drop_small_entries``),
+    destroying ``mat``; the number of entries removed goes to ``removed[name]``."""
+    result, removed[name] = drop_small_entries(mat, DROP_RTOL, scale)
     mat.destroy()
     return result
 
@@ -192,8 +196,9 @@ class Analysis:
         J = nest_view.mat
         result["drop_rtol"] = DROP_RTOL
         removed = result["removed_entries"] = {}
+        scale = result["drop_scale"] = largest_entry(J)
         if not self.condense_solid:
-            J_full = _filtered(J.duplicate(copy=True), removed, "J_full")
+            J_full = _filtered(J.duplicate(copy=True), removed, "J_full", scale)
             result["blocks"] = {"J_full": _block_table(J_full, groups)}
             self._plot(J_full, groups, "J_full")
             J_full.destroy()
@@ -210,7 +215,7 @@ class Analysis:
         matrices["traction"].axpy(1.0, T, structure=DIFFERENT)
         matrices["interface_ale"] = J.duplicate(copy=True)
         zero_entries(matrices["interface_ale"], fluid_rows, groups["u_f"])
-        matrices = {name: _filtered(mat, removed, name) for name, mat in matrices.items()}
+        matrices = {name: _filtered(mat, removed, name, scale) for name, mat in matrices.items()}
         result["blocks"] = {name: _block_table(mat, groups) for name, mat in matrices.items()}
         # The linear contraction factor of Newton's method with each approximation, near this state
         result["contraction"] = {name: contraction(matrices["J_c"], matrices[name]) for name in APPROXIMATIONS}
@@ -219,6 +224,7 @@ class Analysis:
         for name in APPROXIMATIONS:
             difference = matrices["J_c"].duplicate(copy=True)
             difference.axpy(-1.0, matrices[name], structure=DIFFERENT)
+            difference = _filtered(difference, removed, f"left_out_{name}", scale)
             result["left_out"][name] = _block_table(difference, groups)
             difference.destroy()
 
@@ -266,7 +272,7 @@ class Analysis:
         ported = J.duplicate(copy=True)
         zero_entries(ported, fluid_rows, displacement)
         nest_view.data["interface_ale"].add(ported)
-        ported = _filtered(ported, removed, "ported_interface_ale")
+        ported = _filtered(ported, removed, "ported_interface_ale", scale)
         ported_view = _copy_view(nest_view, ported)
         rest = ["v", "p", "u_f"]
         S_blocks = condensed["interface_ale"].getNestSubMatrix
@@ -293,7 +299,7 @@ class Analysis:
         p_is = nest_view.index_sets[nest_view.names.index("p")]
         for name in ("J_c", *APPROXIMATIONS):
             mat = condense_solid_in_layout(nest_view, matrices[name])
-            kinematic[name] = _filtered(mat, removed, f"kinematic_{name}")
+            kinematic[name] = _filtered(mat, removed, f"kinematic_{name}", scale)
             result["kinematic_blocks"][name] = _block_table(kinematic[name], groups)
             # Its fluid rows against the condensation over (v, p, u_f)
             errors = {}
@@ -326,20 +332,20 @@ class Analysis:
             return sub, sub_rows
 
         exact_vp, vp_rows = vp_aij(S_exact, ["v", "p"])
-        exact_vp = _filtered(exact_vp, removed, "exact")
+        exact_vp = _filtered(exact_vp, removed, "exact", scale)
         result["exact_vp"] = {"norm": exact_vp.norm(), "nonzeros": int(count_nonzeros([[exact_vp]]))}
         result["condensed_vp"] = {}
         result["missing_from_exact"] = {}
         condensed_vp = {}
         for name in ("J_c", *APPROXIMATIONS):
             sub, _ = vp_aij(condensed[name], rest)
-            sub = _filtered(sub, removed, f"condensed_{name}")
+            sub = _filtered(sub, removed, f"condensed_{name}", scale)
             condensed_vp[name] = sub
             result["condensed_vp"][name] = {"norm": sub.norm(), "nonzeros": int(count_nonzeros([[sub]]))}
             if name != "J_c":
                 difference = exact_vp.duplicate(copy=True)
                 difference.axpy(-1.0, sub, structure=DIFFERENT)
-                difference = _filtered(difference, removed, f"missing_{name}")
+                difference = _filtered(difference, removed, f"missing_{name}", scale)
                 table = _block_table(difference, vp_rows)
                 table["total"] = {"norm": difference.norm(), "relative": difference.norm() / exact_vp.norm()}
                 result["missing_from_exact"][name] = table

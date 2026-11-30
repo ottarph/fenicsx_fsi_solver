@@ -247,16 +247,19 @@ def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None) 
     return result
 
 
-def drop_small_entries(mat: PETSc.Mat, rtol: float = 1e-14) -> tuple[PETSc.Mat, int]:
-    """A copy of the AIJ matrix ``mat`` without the entries whose magnitude is at most ``rtol`` times the
-    largest of the matrix, removed from its pattern as well: the round-off left where terms cancel, such as
-    the derivative of the interface traction with respect to the interior mesh, or a condensation's
-    cancelled columns, and the explicit zeros the pattern keeps. Collective. Returns the copy and the number
-    of entries removed."""
+def drop_small_entries(mat: PETSc.Mat, rtol: float = 1e-14, scale: float | None = None) -> tuple[PETSc.Mat, int]:
+    """A copy of the AIJ matrix ``mat`` without the entries whose magnitude is at most ``rtol`` times
+    ``scale``, by default the largest entry of the matrix, removed from its pattern as well: the round-off
+    left where terms cancel, such as the derivative of the interface traction with respect to the interior
+    mesh, or a condensation's cancelled columns, and the explicit zeros the pattern keeps. For a difference
+    of two matrices, pass the largest entry of the matrices as ``scale``: where they agree, the difference
+    is round-off, whose own largest entry says nothing. Collective. Returns the copy and the number of
+    entries removed."""
     comm = mat.getComm()
     indptr, cols, vals = mat.getValuesCSR()
-    largest = comm.tompi4py().allreduce(float(np.abs(vals).max(initial=0.0)), op=MPI.MAX)
-    keep = np.abs(vals) > rtol * largest
+    if scale is None:
+        scale = largest_entry(mat)
+    keep = np.abs(vals) > rtol * scale
     kept_before = np.concatenate([[0], np.cumsum(keep)])
     new_indptr = kept_before[indptr].astype(PETSc.IntType)
     result = PETSc.Mat().createAIJ(
@@ -264,6 +267,12 @@ def drop_small_entries(mat: PETSc.Mat, rtol: float = 1e-14) -> tuple[PETSc.Mat, 
     )
     removed = comm.tompi4py().allreduce(int(len(vals) - keep.sum()), op=MPI.SUM)
     return result, removed
+
+
+def largest_entry(mat: PETSc.Mat) -> float:
+    """The largest magnitude of the entries of the AIJ matrix ``mat``. Collective."""
+    _, _, vals = mat.getValuesCSR()
+    return mat.getComm().tompi4py().allreduce(float(np.abs(vals).max(initial=0.0)), op=MPI.MAX)
 
 
 def condense_solid_exact(nest_view: NestView) -> tuple[PETSc.Mat, list, list[PETSc.Mat], float]:
