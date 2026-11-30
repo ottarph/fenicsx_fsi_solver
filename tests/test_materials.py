@@ -115,6 +115,19 @@ def test_imr_piola_tangent_matches_directional_finite_difference(material):
     np.testing.assert_allclose(tangent, (plus - minus) / (2.0 * epsilon), rtol=1e-7, atol=1e-8)
 
 
+def test_stvk_piola_is_the_pulled_back_cauchy_stress(material):
+    """F S equals J sigma F^-T of the Cauchy stress of the same St. Venant-Kirchhoff law."""
+    mesh, u, p, c1, c2 = material
+    dim = u.ufl_shape[0]
+    lambda_, mu = dolfinx.fem.Constant(mesh, 2.0e6), dolfinx.fem.Constant(mesh, 5.0e5)
+    F_value = np.eye(dim) + 0.1 * np.arange(1, dim * dim + 1).reshape(dim, dim) / (dim * dim)
+    F_value[0, 1] += 0.25
+    set_deformation(u, F_value)
+    F = ufl.Identity(dim) + ufl.grad(u)
+    pulled_back = evaluate(ufl.det(F) * Solid.STVK(u, lambda_, mu) * ufl.inv(F).T, mesh)
+    np.testing.assert_allclose(evaluate(Solid.STVK_piola(u, lambda_, mu), mesh), pulled_back, rtol=1e-12, atol=1e-6)
+
+
 # The compressible three-term Mooney-Rivlin material (MR3). The coefficients are those of the FSI2 test
 # preset (C10 + C01 = mu_s / 2 of FSI2, D1 = 2 / K with K = lambda_s + 2 mu_s / 3), with C10 made nonzero
 # so that both distortional invariants enter.

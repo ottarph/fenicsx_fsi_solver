@@ -37,6 +37,18 @@ class Solid:
         sigma = ufl.inv(J) * F * (lambda_ * ufl.tr(E) * Id + 2.0 * mu * E) * F.T
         return sigma
 
+    def STVK_piola(u: dolfinx.fem.Function, lambda_: dolfinx.fem.Constant, mu: dolfinx.fem.Constant):
+        """First Piola-Kirchhoff stress P = F S of the St. Venant-Kirchhoff material, with the second Piola
+        stress S = lambda tr(E) I + 2 mu E of the Green-Lagrange strain E = (F^T F - I) / 2.
+
+        This equals the pull-back J sigma F^-T of the Cauchy stress ``STVK``, but is a polynomial in grad(u),
+        with no determinant or inverse, so its integrals need a much lower quadrature degree.
+        """
+        Id = ufl.Identity(u.ufl_shape[0])
+        F = Id + ufl.grad(u)
+        E = 0.5 * (F.T * F - Id)
+        return F * (lambda_ * ufl.tr(E) * Id + 2.0 * mu * E)
+
     def IMR_elastic(u: dolfinx.fem.Function, c1: dolfinx.fem.Constant, c2: dolfinx.fem.Constant):
         """Elastic Cauchy stress of an incompressible Mooney-Rivlin material.
 

@@ -108,14 +108,12 @@ class FSIForms:
     def solid_piola(self, u_s):
         """The first Piola-Kirchhoff stress of the solid at the displacement u_s.
 
-        The St. Venant-Kirchhoff law gives the Cauchy stress sigma, pulled back as J sigma F^-T; the
-        Mooney-Rivlin law gives the first Piola stress itself.
+        Both laws give the first Piola stress directly: F S for St. Venant-Kirchhoff, and dW/dF for
+        Mooney-Rivlin.
         """
         if self.solid_material == "mooney_rivlin_3":
             return Solid.MR3_piola(u_s, **self.mooney_rivlin_3)
-        F, J = _deformation(u_s)
-        sigma = Solid.STVK(u_s, self.lambda_s, self.mu_s)
-        return J * sigma * ufl.inv(F).T
+        return Solid.STVK_piola(u_s, self.lambda_s, self.mu_s)
 
     def A_E_solid(self, u_s):
         return ufl.inner(self.solid_piola(u_s), ufl.grad(self.dv)) * self.dx_solid
