@@ -10,7 +10,7 @@ theta * v), and the fluid displacement u_f, which moves the mesh, is a coefficie
 the caller updates by a mesh motion solve.
 
 Every term that depends on the time level is theta-weighted, including the mesh transport term and the
-geometric factor J F^-T of the pressure term, so that the scheme is second order in time for theta =
+geometric factor J F^-T = cof(F) of the pressure term, so that the scheme is second order in time for theta =
 1/2 + O(dt) on a moving mesh as well. The pressure is the implicit multiplier of the step (it
 approximates the pressure at t^{n+theta}), and the mass equation A_I is imposed at t^{n+1}, following
 Wick (2011).
@@ -30,6 +30,15 @@ def _deformation(u):
     """Return the deformation gradient F = I + grad(u) and its determinant J."""
     F = ufl.Identity(u.ufl_shape[0]) + ufl.grad(u)
     return F, ufl.det(F)
+
+
+def _cofactor(u):
+    """Return the cofactor J F^-T of the deformation gradient F = I + grad(u).
+
+    UFL forms it from the entries of F, with no division by J, so the forms that use it in place of J and
+    F^-1 are polynomial in grad(u) and need a lower quadrature degree.
+    """
+    return ufl.cofac(ufl.Identity(u.ufl_shape[0]) + ufl.grad(u))
 
 
 @dataclass(frozen=True)
@@ -90,8 +99,9 @@ class FSIForms:
         return self.A_T_mass(v, v_old, u_f, u_f_old) + self.A_T_mesh_transport(v, v_old, u_f, u_f_old)
 
     def A_I(self, v, u_f):
-        F, J = _deformation(u_f)
-        return ufl.div(J * ufl.inv(F) * v) * self.dp * self.dx_fluid
+        """The mass equation div(J F^-1 v) = cof(F) : grad(v), by the Piola identity div(cof(F)^T) = 0, which
+        holds exactly on each cell; this form needs no second derivatives of u_f."""
+        return ufl.inner(_cofactor(u_f), ufl.grad(v)) * self.dp * self.dx_fluid
 
     def A_E_fluid_viscous(self, v, u_f):
         F, J = _deformation(u_f)
@@ -122,10 +132,8 @@ class FSIForms:
         """The pressure term with the implicit pressure p and the geometric factor J F^-T theta-weighted
         between the new and old time levels. With J F^-T at the new level only, the scheme is first
         order in time on a moving mesh."""
-        F, J = _deformation(u_f)
-        F_old, J_old = _deformation(u_f_old)
-        geometry = self.theta * J * ufl.inv(F).T + (1.0 - self.theta) * J_old * ufl.inv(F_old).T
-        return ufl.inner(Fluid.NS_pressure(p) * geometry, ufl.grad(self.dv)) * self.dx_fluid
+        geometry = self.theta * _cofactor(u_f) + (1.0 - self.theta) * _cofactor(u_f_old)
+        return -p * ufl.inner(geometry, ufl.grad(self.dv)) * self.dx_fluid
 
     def build_residual(self, v, v_old, p, u_f, u_f_old, u_s_old):
         """Return the residual of one theta-scheme time step, with u_s condensed out.
