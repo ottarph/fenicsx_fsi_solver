@@ -17,6 +17,7 @@ from xfsi_solver.tools.condensation import (
     drop_ale_derivatives,
     drop_small_entries,
     interface_ale_jacobian_hook,
+    nodal_kinematic_rows,
     use_schur_solve,
     zero_entries,
 )
@@ -415,6 +416,11 @@ def test_fsi2_harmonic_fulljacobian_initialguess_kinematic_condensation_in_layou
             for g in ("u_s", "u_int")
         )
         nodal_error = relative_difference(nodal_view.block("v", "v"), S_blocks[0][0])
+        # The kinematic rows node by node before the condensation give the same Schur complement
+        rows_nodal = nodal_kinematic_rows(nest_view, interface)
+        _, nodal_S_blocks, nodal_made, _ = condense_solid_exact(copy_nest_view(nest_view, rows_nodal))
+        nodal_error = max(nodal_error, relative_difference(nodal_S_blocks[0][0], S_blocks[0][0]))
+        made += [rows_nodal, *nodal_made]
 
         T = nest_view.data["pressure_traction"].assemble()["pressure traction"]
         T_filtered, removed = drop_small_entries(T)

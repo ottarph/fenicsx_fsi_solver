@@ -220,7 +220,7 @@ def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None, 
     The kinematic rows are kept as assembled, the relation in weak form, rho_s M (du - theta dt dv) with the
     consistent mass matrix M of the solid, which couples u_s and u_int at the nodes of the solid cells at the
     interface. With ``nodal=True`` they are multiplied by A^-1 as well, which gives the same relation node by
-    node, [K, I]: theta dt times the injection from v and the identity on u_s and u_int (1 and 0 on a
+    node, [K, I]: K = -theta dt times the injection from v, and the identity on u_s and u_int (1 and 0 on a
     Dirichlet row), so that u_s and u_int are coupled to v only. Collective. Returns a new matrix."""
     J = nest_view.mat if mat is None else mat
     comm = J.getComm()
@@ -251,31 +251,54 @@ def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None, 
     result.axpy(1.0, moved, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
     for obj in (Q, C_S, moved, col_mask):
         obj.destroy()
-    if nodal:
-        # The kinematic rows replaced by A^-1 [B, A] = [K, I]: the identity and K at the column of v.
-        result.diagonalScale(L=row_mask)  # zero the kinematic rows; their pattern is dropped by the caller
-        n_cols = np.full(end - start, -1, dtype=PETSc.IntType)
-        n_vals = np.zeros(end - start)
-        for g, (_, factor) in _kinematic_factors(nest_view).items():
-            rows = index_sets[g].getIndices() - start
-            n_cols[rows] = nest_view.data["v_rows"][g]
-            n_vals[rows] = factor
-        in_solid = np.zeros(end - start, dtype=bool)
-        in_solid[solid - start] = True
-        own = start + np.arange(end - start)
-        # Two entries per kinematic row, the identity and K (0 on a Dirichlet row), sorted by column
-        first = np.where(n_cols < own, n_cols, own)
-        second = np.where(n_cols < own, own, n_cols)
-        first_val = np.where(n_cols < own, n_vals, 1.0)
-        second_val = np.where(n_cols < own, 1.0, n_vals)
-        counts = np.where(in_solid, 2, 0)
-        indptr = np.concatenate([[0], np.cumsum(counts)]).astype(PETSc.IntType)
-        cols = np.stack([first, second], axis=1)[in_solid].ravel().astype(PETSc.IntType)
-        vals = np.stack([first_val, second_val], axis=1)[in_solid].ravel()
-        N = PETSc.Mat().createAIJ(J.getSizes(), csr=(indptr, cols, vals), comm=comm)
-        result.axpy(1.0, N, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
-        N.destroy()
     row_mask.destroy()
+    if nodal:
+        nodal_result = nodal_kinematic_rows(nest_view, result)
+        result.destroy()
+        result = nodal_result
+    return result
+
+
+def nodal_kinematic_rows(nest_view: NestView, mat: PETSc.Mat | None = None) -> PETSc.Mat:
+    """``mat`` (by default the Jacobian of ``nest_view``, else a matrix in its layout) with the kinematic
+    rows of u_s and u_int replaced by A^-1 times those of the Jacobian, [K, I]: the identity on u_s and
+    u_int and K = -theta dt at the column of v at the same dof (1 and 0 on a Dirichlet row). The Jacobian
+    holds the kinematic relation in weak form, rho_s M (du - theta dt dv), weighted by the consistent mass
+    matrix M of the solid; this is the same relation node by node, as fsi2_simplified applies it when it
+    sets the displacement from v. The two are row-equivalent, so Newton's steps, condensations and
+    contraction factors are the same with either. Collective. Returns a new matrix."""
+    J = nest_view.mat if mat is None else mat
+    comm = J.getComm()
+    start, end = J.getOwnershipRange()
+    index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+    solid = np.concatenate([index_sets[g].getIndices() for g in SOLID_GROUPS])
+    keep, _ = J.createVecs()
+    keep.set(1.0)
+    keep.array[solid - start] = 0.0
+    result = J.duplicate(copy=True)
+    result.diagonalScale(L=keep)  # zero the kinematic rows; drop_small_entries removes their pattern
+    keep.destroy()
+    n_cols = np.full(end - start, -1, dtype=PETSc.IntType)
+    n_vals = np.zeros(end - start)
+    for g, (_, factor) in _kinematic_factors(nest_view).items():
+        rows = index_sets[g].getIndices() - start
+        n_cols[rows] = nest_view.data["v_rows"][g]
+        n_vals[rows] = factor
+    in_solid = np.zeros(end - start, dtype=bool)
+    in_solid[solid - start] = True
+    own = start + np.arange(end - start)
+    # Two entries per kinematic row, the identity and K (0 on a Dirichlet row), sorted by column
+    first = np.where(n_cols < own, n_cols, own)
+    second = np.where(n_cols < own, own, n_cols)
+    first_val = np.where(n_cols < own, n_vals, 1.0)
+    second_val = np.where(n_cols < own, 1.0, n_vals)
+    counts = np.where(in_solid, 2, 0)
+    indptr = np.concatenate([[0], np.cumsum(counts)]).astype(PETSc.IntType)
+    cols = np.stack([first, second], axis=1)[in_solid].ravel().astype(PETSc.IntType)
+    vals = np.stack([first_val, second_val], axis=1)[in_solid].ravel()
+    N = PETSc.Mat().createAIJ(J.getSizes(), csr=(indptr, cols, vals), comm=comm)
+    result.axpy(1.0, N, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+    N.destroy()
     return result
 
 
