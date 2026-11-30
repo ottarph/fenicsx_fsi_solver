@@ -180,6 +180,92 @@ def condense_u_s(nest_view: NestView, drop_tol: float = 1e-14) -> tuple[PETSc.Ma
 SOLID_GROUPS = ("u_s", "u_int")
 
 
+def _kinematic_factors(nest_view: NestView) -> dict:
+    """For each group of ``SOLID_GROUPS``: the column of v in the v block of the nest at the dof of each of
+    its rows, and the factor B[i, v(i)] / A[i, i] of the kinematic relation there (-theta dt, or 0 on a
+    Dirichlet row), with A = J[g, g] and B = J[g, v]. See ``condense_solid_exact``."""
+    v_is = nest_view.index_sets[nest_view.names.index("v")]
+    v_rows, v_start = v_is.getIndices(), nest_view.block("v", "v").getOwnershipRangeColumn()[0]
+    factors = {}
+    for g in SOLID_GROUPS:
+        A, B = nest_view.block(g, g), nest_view.block(g, "v")
+        # The column of v in the v block, at the dof of each row of g.
+        positions = np.searchsorted(v_rows, nest_view.data["v_rows"][g])
+        assert np.array_equal(v_rows[positions], nest_view.data["v_rows"][g])
+        v_cols = (v_start + positions).astype(PETSc.IntType)
+        indptr, cols, values = B.getValuesCSR()
+        factor = np.zeros(len(v_cols))
+        for i, col in enumerate(v_cols):
+            row_cols = cols[indptr[i] : indptr[i + 1]]
+            k = np.searchsorted(row_cols, col)
+            if k < len(row_cols) and row_cols[k] == col:
+                factor[i] = values[indptr[i] + k]
+        factor /= A.getDiagonal().array
+        factors[g] = (v_cols, factor)
+    return factors
+
+
+def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None) -> PETSc.Mat:
+    """The kinematic condensation of ``condense_solid_exact`` kept in the layout of the Jacobian: ``mat``
+    (by default the Jacobian of ``nest_view``, else a matrix in its layout whose rows of u_s and u_int are
+    those of the Jacobian) with the columns of u_s and u_int of the other rows moved to the columns of v at
+    the same dofs, times -K = theta dt, and the rows of u_s and u_int kept. This is J T with T = I + E, E
+    taking v to u_s and u_int by the kinematic relation (E = -K), a change of the unknowns that leaves the
+    other rows as the Schur complement S of ``condense_solid_exact`` and the rows of u_s and u_int as the
+    kinematic relation. With no other columns of u_f in the fluid rows, such as in J_0 or the interface ALE
+    Jacobian, the result is block lower triangular in the groups (v, p), (u_s, u_int), u_f. Collective.
+    Returns a new matrix."""
+    J = nest_view.mat if mat is None else mat
+    comm = J.getComm()
+    start, end = J.getOwnershipRange()
+    index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+    # Q[i, v(i)] = -factor = theta dt on the rows i of u_s and u_int, in the global numbering of J
+    q_cols = np.full(end - start, -1, dtype=PETSc.IntType)
+    q_vals = np.zeros(end - start)
+    for g, (_, factor) in _kinematic_factors(nest_view).items():
+        rows = index_sets[g].getIndices() - start
+        q_cols[rows] = nest_view.data["v_rows"][g]
+        q_vals[rows] = -factor
+    has = q_cols >= 0
+    indptr = np.concatenate([[0], np.cumsum(has)]).astype(PETSc.IntType)
+    Q = PETSc.Mat().createAIJ(J.getSizes(), csr=(indptr, q_cols[has], q_vals[has]), comm=comm)
+    solid = np.concatenate([index_sets[g].getIndices() for g in SOLID_GROUPS])
+    rest = np.concatenate([index_sets[n].getIndices() for n in nest_view.names if n not in SOLID_GROUPS])
+    row_mask, col_mask = J.createVecs()
+    row_mask.set(0.0)
+    col_mask.set(0.0)
+    row_mask.array[rest - start] = 1.0
+    col_mask.array[solid - start] = 1.0
+    C_S = J.duplicate(copy=True)
+    C_S.diagonalScale(L=row_mask, R=col_mask)  # the rest rows x the solid columns
+    moved = C_S.matMult(Q)
+    result = J.duplicate(copy=True)
+    result.axpy(-1.0, C_S, structure=PETSc.Mat.Structure.SAME_NONZERO_PATTERN)
+    result.axpy(1.0, moved, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+    for obj in (Q, C_S, moved, row_mask, col_mask):
+        obj.destroy()
+    return result
+
+
+def drop_small_entries(mat: PETSc.Mat, rtol: float = 1e-14) -> tuple[PETSc.Mat, int]:
+    """A copy of the AIJ matrix ``mat`` without the entries whose magnitude is at most ``rtol`` times the
+    largest of the matrix, removed from its pattern as well: the round-off left where terms cancel, such as
+    the derivative of the interface traction with respect to the interior mesh, or a condensation's
+    cancelled columns, and the explicit zeros the pattern keeps. Collective. Returns the copy and the number
+    of entries removed."""
+    comm = mat.getComm()
+    indptr, cols, vals = mat.getValuesCSR()
+    largest = comm.tompi4py().allreduce(float(np.abs(vals).max(initial=0.0)), op=MPI.MAX)
+    keep = np.abs(vals) > rtol * largest
+    kept_before = np.concatenate([[0], np.cumsum(keep)])
+    new_indptr = kept_before[indptr].astype(PETSc.IntType)
+    result = PETSc.Mat().createAIJ(
+        mat.getSizes(), csr=(new_indptr, cols[keep].astype(PETSc.IntType), vals[keep]), comm=comm
+    )
+    removed = comm.tompi4py().allreduce(int(len(vals) - keep.sum()), op=MPI.SUM)
+    return result, removed
+
+
 def condense_solid_exact(nest_view: NestView) -> tuple[PETSc.Mat, list, list[PETSc.Mat], float]:
     """Condense the solid displacement, u_s and u_int, out of the nest Jacobian without inverting
     its mass matrix, by the kinematic relation of the solid.
@@ -205,26 +291,10 @@ def condense_solid_exact(nest_view: NestView) -> tuple[PETSc.Mat, list, list[PET
             if b != "v" and nest_view.block(g, b) is not None and nest_view.block(g, b).norm() != 0.0:
                 raise ValueError(f"The rows of {g} reach {b}, so they are not the kinematic relation alone")
     comm = nest_view.mat.getComm()
-    v_is = nest_view.index_sets[nest_view.names.index("v")]
-    v_rows, v_start = v_is.getIndices(), nest_view.block("v", "v").getOwnershipRangeColumn()[0]
-
     K = {}
-    for g in SOLID_GROUPS:
-        A, B = nest_view.block(g, g), nest_view.block(g, "v")
-        # The column of v in the v block, at the dof of each row of g.
-        positions = np.searchsorted(v_rows, nest_view.data["v_rows"][g])
-        assert np.array_equal(v_rows[positions], nest_view.data["v_rows"][g])
-        v_cols = (v_start + positions).astype(PETSc.IntType)
-        indptr, cols, values = B.getValuesCSR()
-        factor = np.zeros(len(v_cols))
-        for i, col in enumerate(v_cols):
-            row_cols = cols[indptr[i] : indptr[i + 1]]
-            k = np.searchsorted(row_cols, col)
-            if k < len(row_cols) and row_cols[k] == col:
-                factor[i] = values[indptr[i] + k]
-        factor /= A.getDiagonal().array
+    for g, (v_cols, factor) in _kinematic_factors(nest_view).items():
         K[g] = PETSc.Mat().createAIJ(
-            ((len(v_cols), None), (B.getLocalSize()[1], None)),
+            ((len(v_cols), None), (nest_view.block(g, "v").getLocalSize()[1], None)),
             csr=(np.arange(len(v_cols) + 1, dtype=PETSc.IntType), v_cols, factor),
             comm=comm,
         )

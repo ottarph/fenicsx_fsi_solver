@@ -11,9 +11,11 @@ from xfsi_solver.tools.condensation import (
     check_condensation,
     condense_schur,
     condense_solid_exact,
+    condense_solid_in_layout,
     condense_u_s,
     count_nonzeros,
     drop_ale_derivatives,
+    drop_small_entries,
     interface_ale_jacobian_hook,
     use_schur_solve,
     zero_entries,
@@ -374,3 +376,49 @@ def test_fsi2_harmonic_fulljacobian_initialguess_interface_options_are_checked(o
         run(output_dirs, "no_condense", 1, interface_ale=True)
     with pytest.raises(ValueError, match="does not go with"):
         run(output_dirs, "both", 1, condense_solid=True, interface_ale=True, interface_pressure_traction_jacobian=True)
+
+
+def test_fsi2_harmonic_fulljacobian_initialguess_kinematic_condensation_in_layout(output_dirs):
+    # condense_solid_in_layout keeps the kinematic condensation in the layout of the Jacobian: the fluid
+    # rows lose their u_s and u_int columns and hold the condensation of condense_solid_exact, so the
+    # interface ALE Jacobian becomes block lower triangular. drop_small_entries removes the round-off of T
+    # in the u_f columns (Nanson's formula makes them zero) and nothing that matters.
+    checks = []
+
+    def callback(snes, nest_view):
+        if nest_view.data["fluid_ale"].assemble()["pressure"].norm() == 0.0:
+            return
+        index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+        rows = np.concatenate([index_sets[name].getIndices() for name in ("v", "p")])
+        interface = nest_view.mat.duplicate(copy=True)
+        zero_entries(interface, rows, index_sets["u_f"].getIndices())
+        layout = condense_solid_in_layout(nest_view, interface)
+        layout_view = copy_nest_view(nest_view, layout)
+        _, S_blocks, made, _ = condense_solid_exact(copy_nest_view(nest_view, interface))
+        moved = max(
+            0.0 if layout_view.block(r, c) is None else layout_view.block(r, c).norm()
+            for r in ("v", "p")
+            for c in ("u_s", "u_int", "u_f")
+        )
+        error = relative_difference(layout_view.block("v", "v"), S_blocks[0][0])
+
+        T = nest_view.data["pressure_traction"].assemble()["pressure traction"]
+        T_filtered, removed = drop_small_entries(T)
+        u_f_part = copy_nest_view(nest_view, T).block("v", "u_f")
+        # NestView gives None for a block without entries
+        filtered_u_f = copy_nest_view(nest_view, T_filtered).block("v", "u_f")
+        filtered_entries = 0 if filtered_u_f is None else len(filtered_u_f.getValuesCSR()[2])
+        checks.append(
+            (moved, error, removed, u_f_part.norm() / T.norm(), filtered_entries, T_filtered.norm() / T.norm())
+        )
+        for obj in (interface, layout, T_filtered, *made):
+            obj.destroy()
+
+    run(output_dirs, "layout", 2, condense_solid=True, outlet_pressure=1.0e4, jacobian_callback=callback)
+    assert len(checks) > 0
+    for moved, error, removed, u_f_relative, filtered_u_f_entries, norm_ratio in checks:
+        assert moved == 0.0
+        assert error < 1e-12
+        assert removed > 0 and 0.0 < u_f_relative < 1e-20
+        assert filtered_u_f_entries == 0
+        assert abs(norm_ratio - 1.0) < 1e-14
