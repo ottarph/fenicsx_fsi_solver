@@ -66,14 +66,15 @@ def setup(request):
     )
     p.interpolate(lambda x: 100.0 * x[0])
 
-    def forms(rho_f=1e3, rho_s=1e4, **material):
+    def forms(rho_f=1e3, rho_s=1e4, quadrature_degree=None, **material):
+        measure = dx if quadrature_degree is None else dx(metadata={"quadrature_degree": quadrature_degree})
         values = dict(rho_f=rho_f, nu_f=1e-3, rho_s=rho_s, mu_s=MU_S, lambda_s=LAMBDA_S, dt=DT, theta=THETA)
         constants = {name: dolfinx.fem.Constant(mesh, value) for name, value in values.items()}
         if "mooney_rivlin_3" in material:
             material["mooney_rivlin_3"] = {
                 k: dolfinx.fem.Constant(mesh, val) for k, val in material["mooney_rivlin_3"].items()
             }
-        return FSIForms(dv=dv, dp=dp, dx_fluid=dx(FLUID), dx_solid=dx(SOLID), **constants, **material)
+        return FSIForms(dv=dv, dp=dp, dx_fluid=measure(FLUID), dx_solid=measure(SOLID), **constants, **material)
 
     return forms, v, v_old, p, u_f, u_f_old, u_s_old
 
@@ -150,3 +151,75 @@ def test_fsi_forms_reject_an_inconsistent_material(setup, material):
     forms = setup[0]
     with pytest.raises(ValueError):
         forms(**material)
+
+
+def reference_residual(f, v, v_old, p, u_f, u_f_old, u_s_old):
+    """The FSI residual with the St. Venant-Kirchhoff solid, written out directly from the Cauchy stresses
+    pulled back with J (.) F^-T, the inverse deformation gradients and div(J F^-1 v), independently of the
+    cofactor forms of FSIForms."""
+    dim = v.ufl_shape[0]
+    Id = ufl.Identity(dim)
+    dt, theta, rho_f, nu_f = f.dt, f.theta, f.rho_f, f.nu_f
+
+    def kinematics(u):
+        F = Id + ufl.grad(u)
+        return F, ufl.det(F), ufl.inv(F)
+
+    def fluid(v, u, w):
+        F, J, Fi = kinematics(u)
+        sigma = rho_f * nu_f * (ufl.grad(v) * Fi + Fi.T * ufl.grad(v).T)
+        viscous = ufl.inner(J * sigma * Fi.T, ufl.grad(f.dv))
+        convection = rho_f * J * ufl.inner(ufl.grad(v) * Fi * (v - w), f.dv)
+        return (viscous + convection) * f.dx_fluid
+
+    def solid(u):
+        F, J, Fi = kinematics(u)
+        E = 0.5 * (F.T * F - Id)
+        sigma = F * (f.lambda_s * ufl.tr(E) * Id + 2.0 * f.mu_s * E) * F.T / J
+        return ufl.inner(J * sigma * Fi.T, ufl.grad(f.dv)) * f.dx_solid
+
+    F, J, Fi = kinematics(u_f)
+    F_old, J_old, Fi_old = kinematics(u_f_old)
+    w = (u_f - u_f_old) / dt
+    acceleration = ufl.inner((v - v_old) / dt, f.dv)
+    residual = dt * rho_f * 0.5 * (J + J_old) * acceleration * f.dx_fluid + dt * f.rho_s * acceleration * f.dx_solid
+    residual += ufl.div(J * Fi * v) * f.dp * f.dx_fluid
+    geometry = theta * J * Fi.T + (1.0 - theta) * J_old * Fi_old.T
+    residual += dt * ufl.inner(-p * Id * geometry, ufl.grad(f.dv)) * f.dx_fluid
+    residual += dt * theta * fluid(v, u_f, w) + dt * (1.0 - theta) * fluid(v_old, u_f_old, w)
+    u_s = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
+    residual += dt * theta * solid(u_s) + dt * (1.0 - theta) * solid(u_s_old)
+    return residual
+
+
+def test_residual_and_jacobian_match_the_reference_formulation(setup):
+    """The residual and its derivatives in v and p agree with the directly written formulation to rounding,
+    when both are integrated with the same quadrature rule: the cofactor forms are pointwise identities."""
+    forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
+    fsi_forms = forms(quadrature_degree=8)
+    args = (v, v_old, p, u_f, u_f_old, u_s_old)
+    new, reference = fsi_forms.build_residual(*args), reference_residual(fsi_forms, *args)
+
+    direction_v = dolfinx.fem.Function(v.function_space)
+    direction_v.interpolate(
+        lambda x: np.stack([np.sin(3 * x[1]) * x[0], np.cos(2 * x[0]) * x[1], x[0] * x[2]][: v.ufl_shape[0]])
+    )
+    direction_p = dolfinx.fem.Function(p.function_space)
+    direction_p.interpolate(lambda x: np.cos(2 * x[1]) + x[0])
+
+    def assemble(residual):
+        blocks = ufl.extract_blocks(residual)
+        vectors = []
+        for block in blocks:
+            for form in (block, ufl.derivative(block, v, direction_v), ufl.derivative(block, p, direction_p)):
+                form = ufl.algorithms.expand_derivatives(form)
+                if form.empty():
+                    vectors.append(None)
+                    continue
+                vectors.append(dolfinx.fem.assemble_vector(dolfinx.fem.form(form)).array.copy())
+        return vectors
+
+    for a, b in zip(assemble(new), assemble(reference), strict=True):
+        assert (a is None) == (b is None)
+        if a is not None:
+            np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12 * np.abs(b).max())

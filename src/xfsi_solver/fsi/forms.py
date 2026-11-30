@@ -10,7 +10,7 @@ theta * v), and the fluid displacement u_f, which moves the mesh, is a coefficie
 the caller updates by a mesh motion solve.
 
 Every term that depends on the time level is theta-weighted, including the mesh transport term and the
-geometric factor J F^-T of the pressure term, so that the scheme is second order in time for theta =
+geometric factor J F^-T = cof(F) of the pressure term, so that the scheme is second order in time for theta =
 1/2 + O(dt) on a moving mesh as well. The pressure is the implicit multiplier of the step (it
 approximates the pressure at t^{n+theta}), and the mass equation A_I is imposed at t^{n+1}, following
 Wick (2011).
@@ -22,14 +22,22 @@ import dolfinx
 import dolfinx.fem.petsc
 import ufl
 
-from xfsi_solver.fsi.materials import Fluid, Solid
+from xfsi_solver.fsi.materials import Solid
 from xfsi_solver.tools.parameters import SOLID_MATERIALS
 
 
-def _deformation(u):
-    """Return the deformation gradient F = I + grad(u) and its determinant J."""
-    F = ufl.Identity(u.ufl_shape[0]) + ufl.grad(u)
-    return F, ufl.det(F)
+def _determinant(u):
+    """Return the determinant J of the deformation gradient F = I + grad(u)."""
+    return ufl.det(ufl.Identity(u.ufl_shape[0]) + ufl.grad(u))
+
+
+def _cofactor(u):
+    """Return the cofactor J F^-T of the deformation gradient F = I + grad(u).
+
+    UFL forms it from the entries of F, with no division by J, so the forms that use it in place of J and
+    F^-1 are polynomial in grad(u) and need a lower quadrature degree.
+    """
+    return ufl.cofac(ufl.Identity(u.ufl_shape[0]) + ufl.grad(u))
 
 
 @dataclass(frozen=True)
@@ -63,59 +71,52 @@ class FSIForms:
         elif self.mooney_rivlin_3 is not None:
             raise ValueError(f"mooney_rivlin_3 is given, but solid_material is {self.solid_material!r}")
 
-    def _mesh_transport(self, v, u_f, w):
-        """The ALE transport by the mesh velocity w, -rho_f J grad(v) F^-1 w, at one time level."""
-        F, J = _deformation(u_f)
-        return -self.rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * w, self.dv) * self.dx_fluid
+    def _convection(self, v, u_f, w):
+        """The convection relative to the mesh velocity w at one time level, rho_f J grad(v) F^-1 (v - w) =
+        rho_f grad(v) cof(F)^T (v - w): the fluid transport and the ALE mesh transport in one term."""
+        return self.rho_f * ufl.inner(ufl.grad(v) * _cofactor(u_f).T * (v - w), self.dv) * self.dx_fluid
 
-    def A_T_mesh_transport(self, v, v_old, u_f, u_f_old):
-        """The mesh transport term, theta-weighted between the new and old time levels, with the mesh
-        velocity w = (u_f - u_f_old) / dt of the step in both. Evaluated at the new time level only, it
-        makes the scheme first order in time on a moving mesh."""
+    def A_convection(self, v, v_old, u_f, u_f_old):
+        """The convection relative to the mesh, theta-weighted between the new and old time levels, with the
+        mesh velocity w = (u_f - u_f_old) / dt of the step in both. With the mesh transport evaluated at the
+        new time level only, the scheme would be first order in time on a moving mesh."""
         w = (u_f - u_f_old) / self.dt
-        return self.theta * self._mesh_transport(v, u_f, w) + (1.0 - self.theta) * self._mesh_transport(
-            v_old, u_f_old, w
-        )
+        return self.theta * self._convection(v, u_f, w) + (1.0 - self.theta) * self._convection(v_old, u_f_old, w)
 
     def A_T_mass(self, v, v_old, u_f, u_f_old):
-        _, J = _deformation(u_f)
-        _, J_old = _deformation(u_f_old)
+        J = _determinant(u_f)
+        J_old = _determinant(u_f_old)
         J_mid = 0.5 * (J + J_old)
 
         residual = self.rho_f * J_mid * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_fluid
         residual += self.rho_s * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_solid
         return residual
 
-    def A_T(self, v, v_old, u_f, u_f_old):
-        return self.A_T_mass(v, v_old, u_f, u_f_old) + self.A_T_mesh_transport(v, v_old, u_f, u_f_old)
-
     def A_I(self, v, u_f):
-        F, J = _deformation(u_f)
-        return ufl.div(J * ufl.inv(F) * v) * self.dp * self.dx_fluid
+        """The mass equation div(J F^-1 v) = cof(F) : grad(v), by the Piola identity div(cof(F)^T) = 0, which
+        holds exactly on each cell; this form needs no second derivatives of u_f."""
+        return ufl.inner(_cofactor(u_f), ufl.grad(v)) * self.dp * self.dx_fluid
 
     def A_E_fluid_viscous(self, v, u_f):
-        F, J = _deformation(u_f)
-        sigma = Fluid.NS_velocity(u_f, v, self.nu_f, self.rho_f)
-        return ufl.inner(J * sigma * ufl.inv(F).T, ufl.grad(self.dv)) * self.dx_fluid
-
-    def A_E_fluid_transport(self, v, u_f):
-        F, J = _deformation(u_f)
-        return self.rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * v, self.dv) * self.dx_fluid
-
-    def A_E_fluid(self, v, u_f):
-        return self.A_E_fluid_viscous(v, u_f) + self.A_E_fluid_transport(v, u_f)
+        """The viscous term J sigma F^-T : grad(dv), with sigma = rho_f nu_f (G(v) + G(v)^T) for the
+        spatial velocity gradient G(v) = grad(v) F^-1 = grad(v) cof(F)^T / J. Since sigma is symmetric,
+        this is (2 rho_f nu_f / J) sym(grad(v) cof(F)^T) : sym(grad(dv) cof(F)^T), with one division by J
+        in place of the three inverses of F."""
+        J = _determinant(u_f)
+        cofactor = _cofactor(u_f)
+        strain_rate = ufl.sym(ufl.grad(v) * cofactor.T)
+        test_strain = ufl.sym(ufl.grad(self.dv) * cofactor.T)
+        return 2.0 * self.rho_f * self.nu_f / J * ufl.inner(strain_rate, test_strain) * self.dx_fluid
 
     def solid_piola(self, u_s):
         """The first Piola-Kirchhoff stress of the solid at the displacement u_s.
 
-        The St. Venant-Kirchhoff law gives the Cauchy stress sigma, pulled back as J sigma F^-T; the
-        Mooney-Rivlin law gives the first Piola stress itself.
+        Both laws give the first Piola stress directly: F S for St. Venant-Kirchhoff, and dW/dF for
+        Mooney-Rivlin.
         """
         if self.solid_material == "mooney_rivlin_3":
             return Solid.MR3_piola(u_s, **self.mooney_rivlin_3)
-        F, J = _deformation(u_s)
-        sigma = Solid.STVK(u_s, self.lambda_s, self.mu_s)
-        return J * sigma * ufl.inv(F).T
+        return Solid.STVK_piola(u_s, self.lambda_s, self.mu_s)
 
     def A_E_solid(self, u_s):
         return ufl.inner(self.solid_piola(u_s), ufl.grad(self.dv)) * self.dx_solid
@@ -124,10 +125,8 @@ class FSIForms:
         """The pressure term with the implicit pressure p and the geometric factor J F^-T theta-weighted
         between the new and old time levels. With J F^-T at the new level only, the scheme is first
         order in time on a moving mesh."""
-        F, J = _deformation(u_f)
-        F_old, J_old = _deformation(u_f_old)
-        geometry = self.theta * J * ufl.inv(F).T + (1.0 - self.theta) * J_old * ufl.inv(F_old).T
-        return ufl.inner(Fluid.NS_pressure(p) * geometry, ufl.grad(self.dv)) * self.dx_fluid
+        geometry = self.theta * _cofactor(u_f) + (1.0 - self.theta) * _cofactor(u_f_old)
+        return -p * ufl.inner(geometry, ufl.grad(self.dv)) * self.dx_fluid
 
     def build_residual(self, v, v_old, p, u_f, u_f_old, u_s_old):
         """Return the residual of one theta-scheme time step, with u_s condensed out.
@@ -136,11 +135,12 @@ class FSIForms:
         """
         dt, theta = self.dt, self.theta
 
-        residual = dt * self.A_T(v, v_old, u_f, u_f_old)
+        residual = dt * self.A_T_mass(v, v_old, u_f, u_f_old)
+        residual += dt * self.A_convection(v, v_old, u_f, u_f_old)
         residual += self.A_I(v, u_f)
         residual += dt * self.A_P(p, u_f, u_f_old)
-        residual += dt * theta * self.A_E_fluid(v, u_f)
-        residual += dt * (1.0 - theta) * self.A_E_fluid(v_old, u_f_old)
+        residual += dt * theta * self.A_E_fluid_viscous(v, u_f)
+        residual += dt * (1.0 - theta) * self.A_E_fluid_viscous(v_old, u_f_old)
 
         u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
         residual += dt * theta * self.A_E_solid(u_s_condensed)

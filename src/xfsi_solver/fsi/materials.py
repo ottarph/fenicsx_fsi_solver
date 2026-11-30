@@ -37,6 +37,18 @@ class Solid:
         sigma = ufl.inv(J) * F * (lambda_ * ufl.tr(E) * Id + 2.0 * mu * E) * F.T
         return sigma
 
+    def STVK_piola(u: dolfinx.fem.Function, lambda_: dolfinx.fem.Constant, mu: dolfinx.fem.Constant):
+        """First Piola-Kirchhoff stress P = F S of the St. Venant-Kirchhoff material, with the second Piola
+        stress S = lambda tr(E) I + 2 mu E of the Green-Lagrange strain E = (F^T F - I) / 2.
+
+        This equals the pull-back J sigma F^-T of the Cauchy stress ``STVK``, but is a polynomial in grad(u),
+        with no determinant or inverse, so its integrals need a much lower quadrature degree.
+        """
+        Id = ufl.Identity(u.ufl_shape[0])
+        F = Id + ufl.grad(u)
+        E = 0.5 * (F.T * F - Id)
+        return F * (lambda_ * ufl.tr(E) * Id + 2.0 * mu * E)
+
     def IMR_elastic(u: dolfinx.fem.Function, c1: dolfinx.fem.Constant, c2: dolfinx.fem.Constant):
         """Elastic Cauchy stress of an incompressible Mooney-Rivlin material.
 
@@ -89,10 +101,15 @@ class Solid:
         """
         if ufl.shape(F) != (3, 3):
             raise ValueError(f"MR3_energy needs a 3 x 3 deformation gradient, not one of shape {ufl.shape(F)}")
+        # The invariants of Bbar from those of C = F^T F, which has the same ones as F F^T: I1bar = J^(-2/3) I1
+        # and I2bar = J^(-4/3) I2, with tr(C C) = C : C since C is symmetric. This scales two scalars instead
+        # of the tensor Bbar.
         J = ufl.det(F)
-        Bbar = J ** (-2.0 / 3.0) * F * F.T
-        I1bar = ufl.tr(Bbar)
-        I2bar = 0.5 * (ufl.tr(Bbar) ** 2 - ufl.tr(Bbar * Bbar))
+        C = F.T * F
+        I1 = ufl.tr(C)
+        J_23 = J ** (-2.0 / 3.0)
+        I1bar = J_23 * I1
+        I2bar = J_23 * J_23 * 0.5 * (I1 * I1 - ufl.inner(C, C))
         return C10 * (I1bar - 3.0) + C01 * (I2bar - 3.0) + C11 * (I1bar - 3.0) * (I2bar - 3.0) + (J - 1.0) ** 2 / D1
 
     def MR3_piola(u: dolfinx.fem.Function, C10, C01, C11, D1):
