@@ -26,6 +26,7 @@
 #   setsid nohup jobs/fsi2_interface_condensation.sh > output/logs/interface_condensation.txt 2>&1 &
 #
 # Harmonic mesh motion from this state inverts the fluid mesh within about 10 steps, so keep STEPS small.
+# An empty pressure list, such as NEWTON_PRESSURES="", leaves out those runs.
 
 set -euo pipefail
 
@@ -36,11 +37,11 @@ OUT_DIR=${OUT_DIR:-$REPO/output/interface_condensation/${COMMIT:0:7}}
 MESH=${MESH:-$REPO/data/meshes/fsi2/mesh_sec.xdmf}
 INITIAL_STATE=${INITIAL_STATE:-$REPO/output/snapshots/fsi2_simplified/t16.0000}
 T0=${T0:-16.0}
-PLOT_PRESSURES=${PLOT_PRESSURES:-0 11200 89600}
-OTHER_PRESSURES=${OTHER_PRESSURES:-2800 5600 22400 44800}
-NEWTON_PRESSURES=${NEWTON_PRESSURES:-0 11200 89600}
-SHIFT_PLOT_PRESSURES=${SHIFT_PLOT_PRESSURES:-11200 89600}
-SHIFT_PRESSURES=${SHIFT_PRESSURES:-2800 5600 22400 44800}
+PLOT_PRESSURES=${PLOT_PRESSURES-0 11200 89600}
+OTHER_PRESSURES=${OTHER_PRESSURES-2800 5600 22400 44800}
+NEWTON_PRESSURES=${NEWTON_PRESSURES-0 11200 89600}
+SHIFT_PLOT_PRESSURES=${SHIFT_PLOT_PRESSURES-11200 89600}
+SHIFT_PRESSURES=${SHIFT_PRESSURES-2800 5600 22400 44800}
 STEPS=${STEPS:-3}
 
 [[ -f $MESH ]] || { echo "Mesh $MESH not found" >&2; exit 1; }
