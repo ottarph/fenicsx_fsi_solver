@@ -101,10 +101,15 @@ class Solid:
         """
         if ufl.shape(F) != (3, 3):
             raise ValueError(f"MR3_energy needs a 3 x 3 deformation gradient, not one of shape {ufl.shape(F)}")
+        # The invariants of Bbar from those of C = F^T F, which has the same ones as F F^T: I1bar = J^(-2/3) I1
+        # and I2bar = J^(-4/3) I2, with tr(C C) = C : C since C is symmetric. This scales two scalars instead
+        # of the tensor Bbar.
         J = ufl.det(F)
-        Bbar = J ** (-2.0 / 3.0) * F * F.T
-        I1bar = ufl.tr(Bbar)
-        I2bar = 0.5 * (ufl.tr(Bbar) ** 2 - ufl.tr(Bbar * Bbar))
+        C = F.T * F
+        I1 = ufl.tr(C)
+        J_23 = J ** (-2.0 / 3.0)
+        I1bar = J_23 * I1
+        I2bar = J_23 * J_23 * 0.5 * (I1 * I1 - ufl.inner(C, C))
         return C10 * (I1bar - 3.0) + C01 * (I2bar - 3.0) + C11 * (I1bar - 3.0) * (I2bar - 3.0) + (J - 1.0) ** 2 / D1
 
     def MR3_piola(u: dolfinx.fem.Function, C10, C01, C11, D1):
