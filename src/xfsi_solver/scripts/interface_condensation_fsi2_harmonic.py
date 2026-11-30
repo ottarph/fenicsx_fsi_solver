@@ -5,6 +5,14 @@
 """The approximate Jacobians of fsi2_simplified as condensations of the full Jacobian of
 fsi2_harmonic_fulljacobian_initialguess, in the groups (v, p), u_s, u_i, u_f.
 
+The analysis is of the Newton system of fsi2_simplified, the production solver: that solver sets u_s and
+the interface values of u_f from v node by node, so the kinematic rows of u_s and u_i are taken node by
+node here too (``nodal_kinematic_rows``), the identity on u_s and u_i and -theta dt times the injection
+from v. The full-Jacobian solver assembles them in weak form, weighted by the consistent mass matrix of
+the solid, which couples u_s and u_i; the two forms are row-equivalent, so the condensations and
+contraction factors are the same with either, but only the nodal one shows the structure of the
+production solver.
+
 The solver takes one time step (by default from a developed state, with ``move_reference_domain``) with
 its full Jacobian, and ``Analysis``, its ``jacobian_callback``, takes the Jacobian at the state after the
 step, in the call that ``plot_matrices`` makes. u_s is the displacement on the solid cells off the
@@ -23,11 +31,9 @@ layout of the Jacobian:
 and the Jacobians of (v, p) and u_f that Newton solves with once u_s and u_i are condensed out exactly by
 the solid kinematic relation (``condense_solid_exact``), the matrices fsi2_simplified forms with
 ``interface_pressure_traction_jacobian`` and ``interface_ale``. The plots show this condensation in the
-layout of the Jacobian (``condense_solid_in_layout`` with ``nodal=True``, the "kinematic_" plots): the
-columns of u_s and u_i of the other rows eliminated into v by the kinematic rows, and those rows written
-node by node, theta dt times the injection from v and the identity, instead of weighted by the solid mass
-matrix. This makes J_0, J_0 + T and the interface ALE Jacobian block lower triangular in (v, p), u_s, u_i,
-u_f. "exact" is the Schur complement of all
+layout of the Jacobian (``condense_solid_in_layout``, the "kinematic_" plots): the columns of u_s and u_i
+of the other rows eliminated into v by the nodal kinematic rows, which stay. This makes J_0, J_0 + T and the
+interface ALE Jacobian block lower triangular in (v, p), u_s, u_i, u_f. "exact" is the Schur complement of all
 displacement groups, the exact Jacobian of (v, p) with the displacements as functions of v. It is dense
 between the fluid rows and the solid velocity columns, as the mesh motion extends the interface into the
 fluid. For each approximation the script reports what it leaves out of the exact Jacobian, and the
@@ -81,6 +87,7 @@ from xfsi_solver.tools.condensation import (
     count_nonzeros,
     drop_small_entries,
     largest_entry,
+    nodal_kinematic_rows,
     zero_entries,
 )
 from xfsi_solver.tools.matrix_nest import NestView
@@ -91,6 +98,13 @@ DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 #: scale for all, so that an entry two matrices share is kept or removed in both, and their difference is
 #: free of it.
 DROP_RTOL = 1e-14
+
+
+def _nodal(nest_view: NestView, mat: PETSc.Mat) -> PETSc.Mat:
+    """``mat`` with the kinematic rows node by node (``nodal_kinematic_rows``), destroying ``mat``."""
+    result = nodal_kinematic_rows(nest_view, mat)
+    mat.destroy()
+    return result
 
 
 def _filtered(mat: PETSc.Mat, removed: dict, name: str, scale: float) -> PETSc.Mat:
@@ -200,7 +214,7 @@ class Analysis:
         removed = result["removed_entries"] = {}
         scale = result["drop_scale"] = largest_entry(J)
         if not self.condense_solid:
-            J_full = _filtered(J.duplicate(copy=True), removed, "J_full", scale)
+            J_full = _filtered(nodal_kinematic_rows(nest_view), removed, "J_full", scale)
             result["blocks"] = {"J_full": _block_table(J_full, groups)}
             self._plot(J_full, groups, "J_full")
             J_full.destroy()
@@ -217,7 +231,8 @@ class Analysis:
         matrices["traction"].axpy(1.0, T, structure=DIFFERENT)
         matrices["interface_ale"] = J.duplicate(copy=True)
         zero_entries(matrices["interface_ale"], fluid_rows, groups["u_f"])
-        matrices = {name: _filtered(mat, removed, name, scale) for name, mat in matrices.items()}
+        # The kinematic rows node by node, as fsi2_simplified applies the relation
+        matrices = {name: _filtered(_nodal(nest_view, mat), removed, name, scale) for name, mat in matrices.items()}
         result["blocks"] = {name: _block_table(mat, groups) for name, mat in matrices.items()}
         # The linear contraction factor of Newton's method with each approximation, near this state
         result["contraction"] = {name: contraction(matrices["J_c"], matrices[name]) for name in APPROXIMATIONS}
@@ -316,7 +331,9 @@ class Analysis:
             result["kinematic_layout_check"][name] = errors
 
         # The exact condensation of all displacement groups, over (v, p)
-        S_exact, _, exact_made = condense_schur(nest_view, ["u_s", "u_int", "u_f"], "exact")
+        S_exact, _, exact_made = condense_schur(
+            _copy_view(nest_view, matrices["J_c"]), ["u_s", "u_int", "u_f"], "exact"
+        )
         made += exact_made
 
         def vp_aij(S, rest_names):
@@ -362,9 +379,7 @@ class Analysis:
         for name, mat in matrices.items():
             self._plot(mat, groups, name)
         for name, mat in kinematic.items():
-            self._plot(
-                mat, groups, f"kinematic_{name}", f"{TITLES[name]}, $u_s$, $u_i$ condensed, nodal kinematic rows"
-            )
+            self._plot(mat, groups, f"kinematic_{name}", f"{TITLES[name]}, $u_s$ and $u_i$ condensed")
         self._plot_vp(exact_vp, vp_rows, "exact", TITLES["exact"])
 
         for obj in (
