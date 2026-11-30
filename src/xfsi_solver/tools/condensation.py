@@ -205,16 +205,23 @@ def _kinematic_factors(nest_view: NestView) -> dict:
     return factors
 
 
-def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None) -> PETSc.Mat:
-    """The kinematic condensation of ``condense_solid_exact`` kept in the layout of the Jacobian: ``mat``
-    (by default the Jacobian of ``nest_view``, else a matrix in its layout whose rows of u_s and u_int are
-    those of the Jacobian) with the columns of u_s and u_int of the other rows moved to the columns of v at
-    the same dofs, times -K = theta dt, and the rows of u_s and u_int kept. This is J T with T = I + E, E
-    taking v to u_s and u_int by the kinematic relation (E = -K), a change of the unknowns that leaves the
-    other rows as the Schur complement S of ``condense_solid_exact`` and the rows of u_s and u_int as the
-    kinematic relation. With no other columns of u_f in the fluid rows, such as in J_0 or the interface ALE
-    Jacobian, the result is block lower triangular in the groups (v, p), (u_s, u_int), u_f. Collective.
-    Returns a new matrix."""
+def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None, nodal: bool = False) -> PETSc.Mat:
+    """The kinematic condensation of ``condense_solid_exact`` kept in the layout of the Jacobian, by block
+    Gaussian elimination of the rows: in ``mat`` (by default the Jacobian of ``nest_view``, else a matrix in
+    its layout whose rows of u_s and u_int are those of the Jacobian), C_S A^-1 times the kinematic rows
+    [B, A] (A = J[S, S], B = J[S, v], C_S = J[rest, S], S the rows of u_s and u_int) is subtracted from every
+    other row. A^-1 B = K is -theta dt times the dof injection from v, so the other rows lose their columns
+    of u_s and u_int, which reappear in the columns of v at the same dofs, times theta dt: those rows become
+    the Schur complement S of ``condense_solid_exact`` (with the same change to the right-hand side,
+    -C_S A^-1 r_S, zero once the kinematic relation holds). With no columns of u_f in the fluid rows, such as
+    in J_0 or the interface ALE Jacobian, the result is block lower triangular in the groups (v, p),
+    (u_s, u_int), u_f.
+
+    The kinematic rows are kept as assembled, the relation in weak form, rho_s M (du - theta dt dv) with the
+    consistent mass matrix M of the solid, which couples u_s and u_int at the nodes of the solid cells at the
+    interface. With ``nodal=True`` they are multiplied by A^-1 as well, which gives the same relation node by
+    node, [K, I]: theta dt times the injection from v and the identity on u_s and u_int (1 and 0 on a
+    Dirichlet row), so that u_s and u_int are coupled to v only. Collective. Returns a new matrix."""
     J = nest_view.mat if mat is None else mat
     comm = J.getComm()
     start, end = J.getOwnershipRange()
@@ -242,8 +249,33 @@ def condense_solid_in_layout(nest_view: NestView, mat: PETSc.Mat | None = None) 
     result = J.duplicate(copy=True)
     result.axpy(-1.0, C_S, structure=PETSc.Mat.Structure.SAME_NONZERO_PATTERN)
     result.axpy(1.0, moved, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
-    for obj in (Q, C_S, moved, row_mask, col_mask):
+    for obj in (Q, C_S, moved, col_mask):
         obj.destroy()
+    if nodal:
+        # The kinematic rows replaced by A^-1 [B, A] = [K, I]: the identity and K at the column of v.
+        result.diagonalScale(L=row_mask)  # zero the kinematic rows; their pattern is dropped by the caller
+        n_cols = np.full(end - start, -1, dtype=PETSc.IntType)
+        n_vals = np.zeros(end - start)
+        for g, (_, factor) in _kinematic_factors(nest_view).items():
+            rows = index_sets[g].getIndices() - start
+            n_cols[rows] = nest_view.data["v_rows"][g]
+            n_vals[rows] = factor
+        in_solid = np.zeros(end - start, dtype=bool)
+        in_solid[solid - start] = True
+        own = start + np.arange(end - start)
+        # Two entries per kinematic row, the identity and K (0 on a Dirichlet row), sorted by column
+        first = np.where(n_cols < own, n_cols, own)
+        second = np.where(n_cols < own, own, n_cols)
+        first_val = np.where(n_cols < own, n_vals, 1.0)
+        second_val = np.where(n_cols < own, 1.0, n_vals)
+        counts = np.where(in_solid, 2, 0)
+        indptr = np.concatenate([[0], np.cumsum(counts)]).astype(PETSc.IntType)
+        cols = np.stack([first, second], axis=1)[in_solid].ravel().astype(PETSc.IntType)
+        vals = np.stack([first_val, second_val], axis=1)[in_solid].ravel()
+        N = PETSc.Mat().createAIJ(J.getSizes(), csr=(indptr, cols, vals), comm=comm)
+        result.axpy(1.0, N, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
+        N.destroy()
+    row_mask.destroy()
     return result
 
 

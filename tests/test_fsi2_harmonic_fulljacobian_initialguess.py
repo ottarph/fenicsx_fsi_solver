@@ -383,7 +383,7 @@ def test_fsi2_harmonic_fulljacobian_initialguess_kinematic_condensation_in_layou
     # rows lose their u_s and u_int columns and hold the condensation of condense_solid_exact, so the
     # interface ALE Jacobian becomes block lower triangular. drop_small_entries removes the round-off of T
     # in the u_f columns (Nanson's formula makes them zero) and nothing that matters.
-    checks = []
+    checks, nodal_checks = [], []
 
     def callback(snes, nest_view):
         if nest_view.data["fluid_ale"].assemble()["pressure"].norm() == 0.0:
@@ -401,6 +401,20 @@ def test_fsi2_harmonic_fulljacobian_initialguess_kinematic_condensation_in_layou
             for c in ("u_s", "u_int", "u_f")
         )
         error = relative_difference(layout_view.block("v", "v"), S_blocks[0][0])
+        # In nodal form the kinematic rows are [K, I]: no coupling between u_s and u_int, the identity on
+        # their diagonal blocks (Dirichlet rows included), and the same fluid rows.
+        nodal = condense_solid_in_layout(nest_view, interface, nodal=True)
+        nodal_view = copy_nest_view(nest_view, nodal)
+        coupling = max(
+            0.0 if nodal_view.block(a, b) is None else nodal_view.block(a, b).norm()
+            for a, b in (("u_s", "u_int"), ("u_int", "u_s"))
+        )
+        identity_error = max(
+            abs(nodal_view.block(g, g).norm() ** 2 - index_sets[g].getSize())
+            + np.abs(nodal_view.block(g, g).getDiagonal().array - 1.0).max(initial=0.0)
+            for g in ("u_s", "u_int")
+        )
+        nodal_error = relative_difference(nodal_view.block("v", "v"), S_blocks[0][0])
 
         T = nest_view.data["pressure_traction"].assemble()["pressure traction"]
         T_filtered, removed = drop_small_entries(T)
@@ -411,7 +425,8 @@ def test_fsi2_harmonic_fulljacobian_initialguess_kinematic_condensation_in_layou
         checks.append(
             (moved, error, removed, u_f_part.norm() / T.norm(), filtered_entries, T_filtered.norm() / T.norm())
         )
-        for obj in (interface, layout, T_filtered, *made):
+        nodal_checks.append((coupling, identity_error, nodal_error))
+        for obj in (interface, layout, nodal, T_filtered, *made):
             obj.destroy()
 
     run(output_dirs, "layout", 2, condense_solid=True, outlet_pressure=1.0e4, jacobian_callback=callback)
@@ -422,3 +437,7 @@ def test_fsi2_harmonic_fulljacobian_initialguess_kinematic_condensation_in_layou
         assert removed > 0 and 0.0 < u_f_relative < 1e-20
         assert filtered_u_f_entries == 0
         assert abs(norm_ratio - 1.0) < 1e-14
+    for coupling, identity_error, nodal_error in nodal_checks:
+        assert coupling == 0.0
+        assert identity_error < 1e-12
+        assert nodal_error < 1e-12
