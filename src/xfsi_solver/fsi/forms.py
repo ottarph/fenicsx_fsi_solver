@@ -22,14 +22,13 @@ import dolfinx
 import dolfinx.fem.petsc
 import ufl
 
-from xfsi_solver.fsi.materials import Fluid, Solid
+from xfsi_solver.fsi.materials import Solid
 from xfsi_solver.tools.parameters import SOLID_MATERIALS
 
 
-def _deformation(u):
-    """Return the deformation gradient F = I + grad(u) and its determinant J."""
-    F = ufl.Identity(u.ufl_shape[0]) + ufl.grad(u)
-    return F, ufl.det(F)
+def _determinant(u):
+    """Return the determinant J of the deformation gradient F = I + grad(u)."""
+    return ufl.det(ufl.Identity(u.ufl_shape[0]) + ufl.grad(u))
 
 
 def _cofactor(u):
@@ -85,8 +84,8 @@ class FSIForms:
         return self.theta * self._convection(v, u_f, w) + (1.0 - self.theta) * self._convection(v_old, u_f_old, w)
 
     def A_T_mass(self, v, v_old, u_f, u_f_old):
-        _, J = _deformation(u_f)
-        _, J_old = _deformation(u_f_old)
+        J = _determinant(u_f)
+        J_old = _determinant(u_f_old)
         J_mid = 0.5 * (J + J_old)
 
         residual = self.rho_f * J_mid * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_fluid
@@ -99,9 +98,15 @@ class FSIForms:
         return ufl.inner(_cofactor(u_f), ufl.grad(v)) * self.dp * self.dx_fluid
 
     def A_E_fluid_viscous(self, v, u_f):
-        F, J = _deformation(u_f)
-        sigma = Fluid.NS_velocity(u_f, v, self.nu_f, self.rho_f)
-        return ufl.inner(J * sigma * ufl.inv(F).T, ufl.grad(self.dv)) * self.dx_fluid
+        """The viscous term J sigma F^-T : grad(dv), with sigma = rho_f nu_f (G(v) + G(v)^T) for the
+        spatial velocity gradient G(v) = grad(v) F^-1 = grad(v) cof(F)^T / J. Since sigma is symmetric,
+        this is (2 rho_f nu_f / J) sym(grad(v) cof(F)^T) : sym(grad(dv) cof(F)^T), with one division by J
+        in place of the three inverses of F."""
+        J = _determinant(u_f)
+        cofactor = _cofactor(u_f)
+        strain_rate = ufl.sym(ufl.grad(v) * cofactor.T)
+        test_strain = ufl.sym(ufl.grad(self.dv) * cofactor.T)
+        return 2.0 * self.rho_f * self.nu_f / J * ufl.inner(strain_rate, test_strain) * self.dx_fluid
 
     def solid_piola(self, u_s):
         """The first Piola-Kirchhoff stress of the solid at the displacement u_s.
