@@ -72,19 +72,17 @@ class FSIForms:
         elif self.mooney_rivlin_3 is not None:
             raise ValueError(f"mooney_rivlin_3 is given, but solid_material is {self.solid_material!r}")
 
-    def _mesh_transport(self, v, u_f, w):
-        """The ALE transport by the mesh velocity w, -rho_f J grad(v) F^-1 w, at one time level."""
-        F, J = _deformation(u_f)
-        return -self.rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * w, self.dv) * self.dx_fluid
+    def _convection(self, v, u_f, w):
+        """The convection relative to the mesh velocity w at one time level, rho_f J grad(v) F^-1 (v - w) =
+        rho_f grad(v) cof(F)^T (v - w): the fluid transport and the ALE mesh transport in one term."""
+        return self.rho_f * ufl.inner(ufl.grad(v) * _cofactor(u_f).T * (v - w), self.dv) * self.dx_fluid
 
-    def A_T_mesh_transport(self, v, v_old, u_f, u_f_old):
-        """The mesh transport term, theta-weighted between the new and old time levels, with the mesh
-        velocity w = (u_f - u_f_old) / dt of the step in both. Evaluated at the new time level only, it
-        makes the scheme first order in time on a moving mesh."""
+    def A_convection(self, v, v_old, u_f, u_f_old):
+        """The convection relative to the mesh, theta-weighted between the new and old time levels, with the
+        mesh velocity w = (u_f - u_f_old) / dt of the step in both. With the mesh transport evaluated at the
+        new time level only, the scheme would be first order in time on a moving mesh."""
         w = (u_f - u_f_old) / self.dt
-        return self.theta * self._mesh_transport(v, u_f, w) + (1.0 - self.theta) * self._mesh_transport(
-            v_old, u_f_old, w
-        )
+        return self.theta * self._convection(v, u_f, w) + (1.0 - self.theta) * self._convection(v_old, u_f_old, w)
 
     def A_T_mass(self, v, v_old, u_f, u_f_old):
         _, J = _deformation(u_f)
@@ -95,9 +93,6 @@ class FSIForms:
         residual += self.rho_s * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_solid
         return residual
 
-    def A_T(self, v, v_old, u_f, u_f_old):
-        return self.A_T_mass(v, v_old, u_f, u_f_old) + self.A_T_mesh_transport(v, v_old, u_f, u_f_old)
-
     def A_I(self, v, u_f):
         """The mass equation div(J F^-1 v) = cof(F) : grad(v), by the Piola identity div(cof(F)^T) = 0, which
         holds exactly on each cell; this form needs no second derivatives of u_f."""
@@ -107,13 +102,6 @@ class FSIForms:
         F, J = _deformation(u_f)
         sigma = Fluid.NS_velocity(u_f, v, self.nu_f, self.rho_f)
         return ufl.inner(J * sigma * ufl.inv(F).T, ufl.grad(self.dv)) * self.dx_fluid
-
-    def A_E_fluid_transport(self, v, u_f):
-        F, J = _deformation(u_f)
-        return self.rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * v, self.dv) * self.dx_fluid
-
-    def A_E_fluid(self, v, u_f):
-        return self.A_E_fluid_viscous(v, u_f) + self.A_E_fluid_transport(v, u_f)
 
     def solid_piola(self, u_s):
         """The first Piola-Kirchhoff stress of the solid at the displacement u_s.
@@ -142,11 +130,12 @@ class FSIForms:
         """
         dt, theta = self.dt, self.theta
 
-        residual = dt * self.A_T(v, v_old, u_f, u_f_old)
+        residual = dt * self.A_T_mass(v, v_old, u_f, u_f_old)
+        residual += dt * self.A_convection(v, v_old, u_f, u_f_old)
         residual += self.A_I(v, u_f)
         residual += dt * self.A_P(p, u_f, u_f_old)
-        residual += dt * theta * self.A_E_fluid(v, u_f)
-        residual += dt * (1.0 - theta) * self.A_E_fluid(v_old, u_f_old)
+        residual += dt * theta * self.A_E_fluid_viscous(v, u_f)
+        residual += dt * (1.0 - theta) * self.A_E_fluid_viscous(v_old, u_f_old)
 
         u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
         residual += dt * theta * self.A_E_solid(u_s_condensed)
