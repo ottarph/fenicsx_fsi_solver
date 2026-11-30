@@ -23,9 +23,11 @@ layout of the Jacobian:
 and the Jacobians of (v, p) and u_f that Newton solves with once u_s and u_i are condensed out exactly by
 the solid kinematic relation (``condense_solid_exact``), the matrices fsi2_simplified forms with
 ``interface_pressure_traction_jacobian`` and ``interface_ale``. The plots show this condensation in the
-layout of the Jacobian (``condense_solid_in_layout``, the "kinematic_" plots): the columns of u_s and u_i of
-the fluid rows moved to v, and the kinematic rows of u_s and u_i kept, which makes J_0, J_0 + T and the
-interface ALE Jacobian block lower triangular in (v, p), (u_s, u_i), u_f. "exact" is the Schur complement of all
+layout of the Jacobian (``condense_solid_in_layout`` with ``nodal=True``, the "kinematic_" plots): the
+columns of u_s and u_i of the other rows eliminated into v by the kinematic rows, and those rows written
+node by node, theta dt times the injection from v and the identity, instead of weighted by the solid mass
+matrix. This makes J_0, J_0 + T and the interface ALE Jacobian block lower triangular in (v, p), u_s, u_i,
+u_f. "exact" is the Schur complement of all
 displacement groups, the exact Jacobian of (v, p) with the displacements as functions of v. It is dense
 between the fluid rows and the solid velocity columns, as the mesh motion extends the interface into the
 fluid. For each approximation the script reports what it leaves out of the exact Jacobian, and the
@@ -290,15 +292,16 @@ class Analysis:
         for obj in (ported, traction_v):
             obj.destroy()
 
-        # The same condensation kept in the layout of the Jacobian: the columns of u_s and u_i of the other
-        # rows moved to v, the kinematic rows kept. Block lower triangular in (v, p), (u_s, u_i), u_f where
-        # the fluid rows have no u_f columns.
+        # The same condensation kept in the layout of the Jacobian, by eliminating the u_s and u_i columns
+        # of the other rows with the kinematic rows, which are then written node by node (A^-1 times their
+        # weak form): block lower triangular in (v, p), (u_s, u_i), u_f where the fluid rows have no u_f
+        # columns, with the identity on u_s and u_i.
         kinematic = {}
         result["kinematic_blocks"], result["kinematic_layout_check"] = {}, {}
         v_is = nest_view.index_sets[nest_view.names.index("v")]
         p_is = nest_view.index_sets[nest_view.names.index("p")]
         for name in ("J_c", *APPROXIMATIONS):
-            mat = condense_solid_in_layout(nest_view, matrices[name])
+            mat = condense_solid_in_layout(nest_view, matrices[name], nodal=True)
             kinematic[name] = _filtered(mat, removed, f"kinematic_{name}", scale)
             result["kinematic_blocks"][name] = _block_table(kinematic[name], groups)
             # Its fluid rows against the condensation over (v, p, u_f)
@@ -359,7 +362,9 @@ class Analysis:
         for name, mat in matrices.items():
             self._plot(mat, groups, name)
         for name, mat in kinematic.items():
-            self._plot(mat, groups, f"kinematic_{name}", f"{TITLES[name]}, $u_s$, $u_i$ condensed kinematically")
+            self._plot(
+                mat, groups, f"kinematic_{name}", f"{TITLES[name]}, $u_s$, $u_i$ condensed, nodal kinematic rows"
+            )
         self._plot_vp(exact_vp, vp_rows, "exact", TITLES["exact"])
 
         for obj in (
