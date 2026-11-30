@@ -1,0 +1,642 @@
+# Copyright (C) 2026 Ottar Hellan
+#
+# SPDX-License-Identifier: MIT
+
+"""The approximate Jacobians of fsi2_simplified as condensations of the full Jacobian of
+fsi2_harmonic_fulljacobian_initialguess, in the groups (v, p), u_s, u_i, u_f.
+
+The analysis is of the Newton system of fsi2_simplified, the production solver: that solver sets u_s and
+the interface values of u_f from v node by node, so the kinematic rows of u_s and u_i are taken node by
+node here too (``nodal_kinematic_rows``), the identity on u_s and u_i and -theta dt times the injection
+from v. The full-Jacobian solver assembles them in weak form, weighted by the consistent mass matrix of
+the solid, which couples u_s and u_i; the two forms are row-equivalent, so the condensations and
+contraction factors are the same with either, but only the nodal one shows the structure of the
+production solver.
+
+The solver takes one time step (by default from a developed state, with ``move_reference_domain``) with
+its full Jacobian, and ``Analysis``, its ``jacobian_callback``, takes the Jacobian at the state after the
+step, in the call that ``plot_matrices`` makes. u_s is the displacement on the solid cells off the
+interface, u_i (``u_int`` in the solver) that on the interface, and u_f the other displacement dofs.
+
+With ``condense_solid=True`` the solid stress is a function of v by the kinematic relation, so the
+solid stress derivatives with respect to u_s and the solid side of u_i are in the (v, v) block, and the
+Jacobian J_c holds in (v, p) x (u_i, u_f) only the fluid ALE derivative C. From J_c it forms, in the
+layout of the Jacobian:
+
+- "J_c": J_c itself;
+- "J_0": J_c without (v, p) x (u_s, u_i, u_f), the Jacobian of fsi2_simplified;
+- "traction": J_0 with the derivative T of the pressure's interface traction in (v, p) x u_i;
+- "interface_ale": J_c without (v, p) x u_f;
+
+and the Jacobians of (v, p) and u_f that Newton solves with once u_s and u_i are condensed out exactly by
+the solid kinematic relation (``condense_solid_exact``), the matrices fsi2_simplified forms with
+``interface_pressure_traction_jacobian`` and ``interface_ale``. The plots show this condensation in the
+layout of the Jacobian (``condense_solid_in_layout``, the "kinematic_" plots): the columns of u_s and u_i
+of the other rows eliminated into v by the nodal kinematic rows, which stay. This makes J_0, J_0 + T and the
+interface ALE Jacobian block lower triangular in (v, p), u_s, u_i, u_f. "exact" is the Schur complement of all
+displacement groups, the exact Jacobian of (v, p) with the displacements as functions of v. It is dense
+between the fluid rows and the solid velocity columns, as the mesh motion extends the interface into the
+fluid. For each approximation the script reports what it leaves out of the exact Jacobian, and the
+blocks of each term of C.
+
+With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
+the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
+solid does not carry the extra load, but whose Jacobian differs from that at the solution only by P_s
+times the derivatives of the pressure terms at a unit pressure. This isolates the effect of the mean
+pressure, while ``--outlet-pressure`` applied at once in one step also leaves a pressure gradient of the
+same order, from the solid's compression.
+
+With ``condense_solid=False``, the Jacobian has the solid stress derivative in (v, u_s) and (v, u_i), and
+only it is plotted.
+
+The results go to ``--out-dir``: ``analysis.json`` with the block norms, nonzeros and the differences,
+and a spy plot and a block norm plot of each matrix (``plot_matrix_blocks``). Before either, the entries of
+each matrix at most ``DROP_RTOL`` times the largest entry of the Jacobian are removed from it
+(``drop_small_entries``): round-off where terms cancel, such as the derivative of the interface traction
+with respect to the interior mesh, and the explicit zeros of the assembled pattern; ``analysis.json``
+counts them under "removed_entries". The
+matrices are gathered on rank 0, and the spy plots order the dofs within each group as the ranks number
+them, so run it on one rank for readable spy plots. The exact Schur complement of mesh_sec takes about a
+minute and 3 GB.
+
+    mpirun -n 1 python -m xfsi_solver.scripts.interface_condensation_fsi2_harmonic \\
+        --initial-state-dir output/snapshots/fsi2_simplified/t16.0000 --outlet-pressure 11200 \\
+        --out-dir output/figures/interface_condensation/P11200
+
+``--newton-variant`` instead runs ``--steps`` time steps with Newton on one Jacobian, "full", "J_0"
+(``J_0_jacobian_hook``), "traction" (``interface_pressure_traction_jacobian``) or "interface_ale"
+(``interface_ale``), to a strict tolerance, and keeps only the Newton log, ``newton.txt``.
+
+``--summarize DIR ...`` instead reads the ``analysis.json`` of the runs in the directories and plots
+the parts each approximation leaves out against the outlet pressure, and the terms of C, into the
+directory of ``--out-dir``.
+"""
+
+import argparse
+import json
+from pathlib import Path
+
+import numpy as np
+from mpi4py import MPI
+from petsc4py import PETSc
+
+from xfsi_solver.tools.condensation import (
+    condense_schur,
+    condense_solid_exact,
+    condense_solid_in_layout,
+    count_nonzeros,
+    drop_small_entries,
+    largest_entry,
+    nodal_kinematic_rows,
+    zero_entries,
+)
+from xfsi_solver.tools.matrix_nest import NestView
+
+DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
+#: Entries at most this times the largest entry of the Jacobian are removed from every matrix before it is
+#: measured or plotted: round-off where terms cancel, and the explicit zeros of the assembled pattern. One
+#: scale for all, so that an entry two matrices share is kept or removed in both, and their difference is
+#: free of it.
+DROP_RTOL = 1e-14
+
+
+def _nodal(nest_view: NestView, mat: PETSc.Mat) -> PETSc.Mat:
+    """``mat`` with the kinematic rows node by node (``nodal_kinematic_rows``), destroying ``mat``."""
+    result = nodal_kinematic_rows(nest_view, mat)
+    mat.destroy()
+    return result
+
+
+def _filtered(mat: PETSc.Mat, removed: dict, name: str, scale: float) -> PETSc.Mat:
+    """``mat`` without its entries at most ``DROP_RTOL`` times ``scale`` (``drop_small_entries``),
+    destroying ``mat``; the number of entries removed goes to ``removed[name]``."""
+    result, removed[name] = drop_small_entries(mat, DROP_RTOL, scale)
+    mat.destroy()
+    return result
+
+
+#: The groups of the plots, as unions of the groups of the solver, and their labels
+GROUPS = {"(v,p)": ("v", "p"), "u_s": ("u_s",), "u_i": ("u_int",), "u_f": ("u_f",)}
+LABELS = {"(v,p)": "$(v,p)$", "u_s": "$u_s$", "u_i": "$u_i$", "u_f": "$u_f$"}
+#: The approximations of the Jacobian, in the order of the plots
+APPROXIMATIONS = ("J_0", "traction", "interface_ale")
+TITLES = {
+    "J_full": "Full Jacobian",
+    "J_c": "Full Jacobian, solid stress in terms of v",
+    "J_0": "J_0",
+    "traction": "J_0 + interface pressure traction",
+    "interface_ale": "Interface ALE",
+    "exact": "Exact condensation of all displacements",
+}
+
+
+def _owned(nest_view: NestView, names) -> np.ndarray:
+    index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+    return np.sort(np.concatenate([index_sets[name].getIndices() for name in names]))
+
+
+def _copy_view(nest_view: NestView, mat: PETSc.Mat) -> NestView:
+    return NestView(mat, [s.getIndices() for s in nest_view.index_sets], list(nest_view.names), nest_view.data)
+
+
+def _sum(matrices) -> PETSc.Mat:
+    total = None
+    for matrix in matrices:
+        if total is None:
+            total = matrix.duplicate(copy=True)
+        else:
+            total.axpy(1.0, matrix, structure=DIFFERENT)
+    return total
+
+
+def _column_mask(mat: PETSc.Mat, columns: np.ndarray) -> PETSc.Vec:
+    mask = mat.createVecRight()
+    mask.set(0.0)
+    mask.array[columns - mat.getOwnershipRangeColumn()[0]] = 1.0
+    return mask
+
+
+def _block_table(mat: PETSc.Mat, groups: dict) -> dict:
+    """The Frobenius norm and the number of nonzero entries of each block of ``mat`` by ``groups``, a dict
+    from name to the owned global rows, the same for its columns. Collective."""
+    comm = mat.getComm()
+    table = {}
+    for a, rows in groups.items():
+        row_is = PETSc.IS().createGeneral(rows.astype(PETSc.IntType), comm=comm)
+        for b, cols in groups.items():
+            col_is = PETSc.IS().createGeneral(cols.astype(PETSc.IntType), comm=comm)
+            block = mat.createSubMatrix(row_is, col_is)
+            _, _, values = block.getValuesCSR()
+            nonzeros = comm.tompi4py().allreduce(int(np.count_nonzero(values)), op=MPI.SUM)
+            table[f"{a},{b}"] = {"norm": block.norm(), "nonzeros": nonzeros}
+            block.destroy()
+            col_is.destroy()
+        row_is.destroy()
+    return table
+
+
+def _nest_rows(S: PETSc.Mat, rest: list[str]) -> dict:
+    """The owned rows of each group of the nest ``S`` over the groups ``rest``, in its own layout."""
+    return dict(zip(rest, (s.getIndices() for s in S.getNestISs()[0]), strict=True))
+
+
+class Analysis:
+    """The ``jacobian_callback``: does nothing in the Newton iterations, and analyses the Jacobian in the
+    call after the solve, which ``plot_matrices`` makes at the final state, when the SNES has converged."""
+
+    def __init__(self, out_dir: Path, condense_solid: bool, plot: bool = True, pressure_shift: float = 0.0):
+        self.out_dir = Path(out_dir)
+        self.pressure_shift = pressure_shift
+        self.shifted = False
+        self.condense_solid = condense_solid
+        self.plot = plot
+        self.result = None
+        self.__name__ = "Analysis"  # for the title of the solver's own plots
+
+    def __call__(self, snes: PETSc.SNES, nest_view: NestView) -> None:
+        if snes.getConvergedReason() <= 0:
+            return
+        if self.pressure_shift != 0.0 and not self.shifted:
+            # Shift the pressure of the solution and assemble the Jacobian there, which calls this again.
+            self.shifted = True
+            x = snes.getSolution()
+            p_is = nest_view.index_sets[nest_view.names.index("p")]
+            p = x.getSubVector(p_is)
+            p.shift(self.pressure_shift)
+            x.restoreSubVector(p_is, p)
+            J, P, _ = snes.getJacobian()
+            snes.computeJacobian(x, J, P)
+            return
+        groups = {name: _owned(nest_view, members) for name, members in GROUPS.items()}
+        result = {"iteration": snes.getIterationNumber(), "condense_solid": self.condense_solid}
+        J = nest_view.mat
+        result["drop_rtol"] = DROP_RTOL
+        removed = result["removed_entries"] = {}
+        scale = result["drop_scale"] = largest_entry(J)
+        if not self.condense_solid:
+            J_full = _filtered(nodal_kinematic_rows(nest_view), removed, "J_full", scale)
+            result["blocks"] = {"J_full": _block_table(J_full, groups)}
+            self._plot(J_full, groups, "J_full")
+            J_full.destroy()
+            self.result = result
+            return
+
+        fluid_rows = groups["(v,p)"]
+        displacement = np.sort(np.concatenate([groups[g] for g in ("u_s", "u_i", "u_f")]))
+        matrices = {"J_c": J.duplicate(copy=True)}
+        matrices["J_0"] = J.duplicate(copy=True)
+        zero_entries(matrices["J_0"], fluid_rows, displacement)
+        T = nest_view.data["pressure_traction"].assemble()["pressure traction"]
+        matrices["traction"] = matrices["J_0"].duplicate(copy=True)
+        matrices["traction"].axpy(1.0, T, structure=DIFFERENT)
+        matrices["interface_ale"] = J.duplicate(copy=True)
+        zero_entries(matrices["interface_ale"], fluid_rows, groups["u_f"])
+        # The kinematic rows node by node, as fsi2_simplified applies the relation
+        matrices = {name: _filtered(_nodal(nest_view, mat), removed, name, scale) for name, mat in matrices.items()}
+        result["blocks"] = {name: _block_table(mat, groups) for name, mat in matrices.items()}
+        # The linear contraction factor of Newton's method with each approximation, near this state
+        result["contraction"] = {name: contraction(matrices["J_c"], matrices[name]) for name in APPROXIMATIONS}
+        # What each approximation leaves out of J_c, by block
+        result["left_out"] = {}
+        for name in APPROXIMATIONS:
+            difference = matrices["J_c"].duplicate(copy=True)
+            difference.axpy(-1.0, matrices[name], structure=DIFFERENT)
+            difference = _filtered(difference, removed, f"left_out_{name}", scale)
+            result["left_out"][name] = _block_table(difference, groups)
+            difference.destroy()
+
+        # The terms of C, by rows v and p and columns u_i and u_f, and T and the pressure term without it
+        C = nest_view.data["fluid_ale"].assemble()
+        row_groups = {"v": _owned(nest_view, ["v"]), "p": _owned(nest_view, ["p"])}
+        col_groups = {"u_i": groups["u_i"], "u_f": groups["u_f"]}
+
+        def term_blocks(mat):
+            out = {}
+            for r, rows in row_groups.items():
+                row_is = PETSc.IS().createGeneral(rows.astype(PETSc.IntType), comm=J.getComm())
+                for c, cols in col_groups.items():
+                    col_is = PETSc.IS().createGeneral(cols.astype(PETSc.IntType), comm=J.getComm())
+                    block = mat.createSubMatrix(row_is, col_is)
+                    out[f"{r},{c}"] = block.norm()
+                    for obj in (block, col_is):
+                        obj.destroy()
+                row_is.destroy()
+            return out
+
+        result["terms"] = {name: term_blocks(mat) for name, mat in C.items()}
+        result["terms"]["pressure traction T"] = term_blocks(T)
+        pressure_without_T = C["pressure"].duplicate(copy=True)
+        pressure_without_T.axpy(-1.0, T, structure=DIFFERENT)
+        result["terms"]["pressure - T"] = term_blocks(pressure_without_T)
+        pressure_without_T.destroy()
+        total = _sum(C.values())
+        check = matrices["J_c"].duplicate(copy=True)
+        check.axpy(-1.0, matrices["J_0"], structure=DIFFERENT)
+        check.axpy(-1.0, total, structure=DIFFERENT)
+        result["fluid_ale_check"] = check.norm() / total.norm()
+        for obj in (check, total):
+            obj.destroy()
+
+        # The matrices with u_s and u_i condensed out exactly by the kinematic relation, over (v, p, u_f)
+        condensed, made = {}, []
+        for name in ("J_c", *APPROXIMATIONS):
+            S, _, S_made, relation_error = condense_solid_exact(_copy_view(nest_view, matrices[name]))
+            condensed[name] = S
+            made += S_made
+        result["relation_error"] = relation_error
+        # The ported interface ALE terms, J_0 + theta dt C K, against the condensed column form
+        # (assembled into a copy of the Jacobian, whose pattern holds the terms, before filtering)
+        ported = J.duplicate(copy=True)
+        zero_entries(ported, fluid_rows, displacement)
+        nest_view.data["interface_ale"].add(ported)
+        ported = _filtered(ported, removed, "ported_interface_ale", scale)
+        ported_view = _copy_view(nest_view, ported)
+        rest = ["v", "p", "u_f"]
+        S_blocks = condensed["interface_ale"].getNestSubMatrix
+        result["ported_interface_ale_error"] = {
+            f"{r},{c}": _relative(ported_view.block(r, c), S_blocks(rest.index(r), rest.index(c)))
+            for r, c in (("v", "v"), ("p", "v"), ("v", "p"))
+        }
+        # The traction terms as fsi2_simplified forms them, in the columns of v, against the condensed T
+        T_v = nest_view.data["pressure_traction_v"].assemble()["pressure traction"]
+        traction_v = matrices["J_0"].duplicate(copy=True)
+        traction_v.axpy(1.0, T_v, structure=DIFFERENT)
+        result["ported_traction_error"] = _relative(
+            _copy_view(nest_view, traction_v).block("v", "v"), condensed["traction"].getNestSubMatrix(0, 0)
+        )
+        for obj in (ported, traction_v):
+            obj.destroy()
+
+        # The same condensation kept in the layout of the Jacobian, by eliminating the u_s and u_i columns
+        # of the other rows with the kinematic rows, which are then written node by node (A^-1 times their
+        # weak form): block lower triangular in (v, p), (u_s, u_i), u_f where the fluid rows have no u_f
+        # columns, with the identity on u_s and u_i.
+        kinematic = {}
+        result["kinematic_blocks"], result["kinematic_layout_check"] = {}, {}
+        v_is = nest_view.index_sets[nest_view.names.index("v")]
+        p_is = nest_view.index_sets[nest_view.names.index("p")]
+        for name in ("J_c", *APPROXIMATIONS):
+            mat = condense_solid_in_layout(nest_view, matrices[name], nodal=True)
+            kinematic[name] = _filtered(mat, removed, f"kinematic_{name}", scale)
+            result["kinematic_blocks"][name] = _block_table(kinematic[name], groups)
+            # Its fluid rows against the condensation over (v, p, u_f)
+            errors = {}
+            for (r, r_is), (c, c_is), (i, j) in (
+                (("v", v_is), ("v", v_is), (0, 0)),
+                (("p", p_is), ("v", v_is), (1, 0)),
+            ):
+                block = kinematic[name].createSubMatrix(r_is, c_is)
+                errors[f"{r},{c}"] = _relative(block, condensed[name].getNestSubMatrix(i, j))
+                block.destroy()
+            result["kinematic_layout_check"][name] = errors
+
+        # The exact condensation of all displacement groups, over (v, p)
+        S_exact, _, exact_made = condense_schur(
+            _copy_view(nest_view, matrices["J_c"]), ["u_s", "u_int", "u_f"], "exact"
+        )
+        made += exact_made
+
+        def vp_aij(S, rest_names):
+            """The (v, p) part of the nest S as an AIJ matrix, and its rows of v and p."""
+            aij = S.convert("aij", out=PETSc.Mat())
+            rows = _nest_rows(S, rest_names)
+            vp = np.sort(np.concatenate([rows["v"], rows["p"]]))
+            vp_is = PETSc.IS().createGeneral(vp.astype(PETSc.IntType), comm=J.getComm())
+            sub = aij.createSubMatrix(vp_is, vp_is)
+            aij.destroy()
+            vp_is.destroy()
+            # In the layout of sub, v comes first on each rank, as in the nest
+            local_v = len(rows["v"])
+            start = sub.getOwnershipRange()[0]
+            sub_rows = {"v": start + np.arange(local_v), "p": start + local_v + np.arange(len(rows["p"]))}
+            return sub, sub_rows
+
+        exact_vp, vp_rows = vp_aij(S_exact, ["v", "p"])
+        exact_vp = _filtered(exact_vp, removed, "exact", scale)
+        result["exact_vp"] = {"norm": exact_vp.norm(), "nonzeros": int(count_nonzeros([[exact_vp]]))}
+        result["condensed_vp"] = {}
+        result["missing_from_exact"] = {}
+        condensed_vp = {}
+        for name in ("J_c", *APPROXIMATIONS):
+            sub, _ = vp_aij(condensed[name], rest)
+            sub = _filtered(sub, removed, f"condensed_{name}", scale)
+            condensed_vp[name] = sub
+            result["condensed_vp"][name] = {"norm": sub.norm(), "nonzeros": int(count_nonzeros([[sub]]))}
+            if name != "J_c":
+                difference = exact_vp.duplicate(copy=True)
+                difference.axpy(-1.0, sub, structure=DIFFERENT)
+                difference = _filtered(difference, removed, f"missing_{name}", scale)
+                table = _block_table(difference, vp_rows)
+                table["total"] = {"norm": difference.norm(), "relative": difference.norm() / exact_vp.norm()}
+                result["missing_from_exact"][name] = table
+                if name == "interface_ale":
+                    self._plot_vp(difference, vp_rows, "missing_interface_ale", "Exact minus interface ALE")
+                difference.destroy()
+        result["exact_vp_blocks"] = _block_table(exact_vp, vp_rows)
+
+        # Plots: the matrices in the layout of the Jacobian, before and after the kinematic condensation, and
+        # the exact condensation over v and p.
+        for name, mat in matrices.items():
+            self._plot(mat, groups, name)
+        for name, mat in kinematic.items():
+            self._plot(mat, groups, f"kinematic_{name}", f"{TITLES[name]}, $u_s$ and $u_i$ condensed")
+        self._plot_vp(exact_vp, vp_rows, "exact", TITLES["exact"])
+
+        for obj in (
+            *matrices.values(),
+            *kinematic.values(),
+            *condensed.values(),
+            *condensed_vp.values(),
+            S_exact,
+            exact_vp,
+            *made,
+        ):
+            obj.destroy()
+        self.result = result
+
+    def _plot(self, mat, groups, label, title=None):
+        if not self.plot:
+            return
+        from xfsi_solver.tools.matrix_blocks import plot_matrix_blocks
+
+        names = list(groups)
+        plot_matrix_blocks(
+            mat,
+            {label: ([groups[n] for n in names], [LABELS[n] for n in names])},
+            title or TITLES[label],
+            self.out_dir,
+            self.time,
+        )
+
+    def _plot_vp(self, mat, rows, label, title):
+        if not self.plot:
+            return
+        from xfsi_solver.tools.matrix_blocks import plot_matrix_blocks
+
+        plot_matrix_blocks(mat, {label: ([rows["v"], rows["p"]], ["$v$", "$p$"])}, title, self.out_dir, self.time)
+
+
+def contraction(J: PETSc.Mat, J_approx: PETSc.Mat, iterations: int = 60, seed: int = 0) -> float:
+    """The spectral radius of I - J_approx^-1 J, the linear contraction factor of Newton's method with
+    J_approx in place of J near the solution, by power iteration from a random vector, with J_approx
+    solved by MUMPS LU. The dominant eigenvalues may be a complex pair, so the factor is taken over the
+    last two iterations, sqrt(|x_k| / |x_(k-2)|). Collective."""
+    ksp = PETSc.KSP().create(J.getComm())
+    ksp.setOperators(J_approx)
+    ksp.setType("preonly")
+    ksp.getPC().setType("lu")
+    ksp.getPC().setFactorSolverType("mumps")
+    ksp.setUp()
+    x, y = J.createVecs()
+    z = x.duplicate()
+    random = PETSc.Random().create(J.getComm())
+    random.setSeed(seed)
+    x.setRandom(random)
+    x.normalize()
+    norms = []
+    for _ in range(iterations):
+        J.mult(x, y)
+        ksp.solve(y, z)
+        x.axpy(-1.0, z)
+        norms.append(x.norm())
+        x.scale(1.0 / norms[-1])
+    for obj in (ksp, y, z, x, random):
+        obj.destroy()
+    return float(np.sqrt(norms[-1] * norms[-2]))
+
+
+def _relative(a: PETSc.Mat, b: PETSc.Mat) -> float:
+    difference = a.duplicate(copy=True)
+    difference.axpy(-1.0, b, structure=DIFFERENT)
+    result = difference.norm() / b.norm()
+    difference.destroy()
+    return result
+
+
+def run(args) -> None:
+    from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import solve
+
+    out_dir = Path(args.out_dir)
+    comm = MPI.COMM_WORLD
+    if comm.rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    comm.barrier()
+    analysis = Analysis(out_dir, args.condense_solid, plot=not args.no_plots, pressure_shift=args.pressure_shift)
+    # The time of the state after the step, for the plot titles
+    analysis.time = args.t0 + args.dt
+    solve(
+        mesh_path=args.mesh,
+        T=args.t0 + args.dt,
+        dt_val=args.dt,
+        output_path=str(out_dir / "run.bp"),
+        output_path_p=str(out_dir / "run_p.bp"),
+        qoi_path=str(out_dir / "qoi.txt"),
+        newton_log_path=str(out_dir / "newton.txt"),
+        initial_state_dir=args.initial_state_dir,
+        move_reference_domain=args.initial_state_dir is not None,
+        condense_solid=args.condense_solid,
+        outlet_pressure=args.outlet_pressure,
+        jacobian_callback=analysis,
+        plot_matrices=True,
+        plot_matrices_dir=str(out_dir / "solver"),
+    )
+    if comm.rank == 0:
+        result = {
+            "mesh": args.mesh,
+            "initial_state_dir": args.initial_state_dir,
+            "dt": args.dt,
+            "t": args.t0 + args.dt,
+            "outlet_pressure": args.outlet_pressure,
+            "pressure_shift": args.pressure_shift,
+            **analysis.result,
+        }
+        (out_dir / "analysis.json").write_text(json.dumps(result, indent=1))
+        print(f"Wrote {out_dir / 'analysis.json'}")
+
+
+NEWTON_VARIANTS = ("full", "J_0", "traction", "interface_ale")
+
+
+def run_newton(args) -> None:
+    """``--steps`` steps with Newton on the Jacobian ``args.newton_variant``, with the Newton log only."""
+    from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import solve
+    from xfsi_solver.tools.condensation import J_0_jacobian_hook
+
+    out_dir = Path(args.out_dir)
+    if MPI.COMM_WORLD.rank == 0:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    MPI.COMM_WORLD.barrier()
+    options = {
+        "full": {},
+        "J_0": {"jacobian_callback": J_0_jacobian_hook},
+        "traction": {"interface_pressure_traction_jacobian": True},
+        "interface_ale": {"interface_ale": True},
+    }[args.newton_variant]
+    solve(
+        mesh_path=args.mesh,
+        T=args.t0 + args.steps * args.dt,
+        dt_val=args.dt,
+        output_path=str(out_dir / "run.bp"),
+        output_path_p=str(out_dir / "run_p.bp"),
+        qoi_path=str(out_dir / "qoi.txt"),
+        newton_log_path=str(out_dir / "newton.txt"),
+        initial_state_dir=args.initial_state_dir,
+        move_reference_domain=args.initial_state_dir is not None,
+        condense_solid=True,
+        outlet_pressure=args.outlet_pressure,
+        snes_atol=args.snes_atol,
+        snes_rtol=0.0,
+        snes_stol=0.0,
+        snes_max_it=30,
+        **options,
+    )
+
+
+def summarize(directories, out_dir: Path) -> None:
+    """Plot what each approximation leaves out of the exact condensed Jacobian against the outlet
+    pressure, and the blocks of the terms of C at each pressure, from the ``analysis.json`` of the runs
+    in ``directories``."""
+    import matplotlib.pyplot as plt
+
+    results = [json.loads((Path(d) / "analysis.json").read_text()) for d in directories]
+    results = [r for r in results if r["condense_solid"]]
+    for r in results:
+        r["mean_pressure"] = r["outlet_pressure"] + r.get("pressure_shift", 0.0)
+    results = sorted(results, key=lambda r: r["mean_pressure"])
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pressures = np.array([r["mean_pressure"] for r in results]) / 1e3
+    colors = {"J_0": "#c2410c", "traction": "#2563eb", "interface_ale": "#059669"}
+    names = {"J_0": "$J_0$", "traction": "$J_0$ + traction", "interface_ale": "interface ALE"}
+
+    xlabel = (
+        "mean pressure shift (kPa)" if any(r.get("pressure_shift", 0.0) for r in results) else "outlet pressure (kPa)"
+    )
+    styles = {"J_0": "o-", "traction": "s--", "interface_ale": "^-"}
+    fig, axes = plt.subplots(1, 3, figsize=(15, 4.2))
+    for name in APPROXIMATIONS:
+        axes[0].plot(
+            pressures, [r["contraction"][name] for r in results], styles[name], color=colors[name], label=names[name]
+        )
+    axes[0].set_title(r"Newton contraction factor $\rho(I - J_{approx}^{-1} J)$")
+    for ax, (key, label) in zip(axes[1:], (("v,v", "(v, v) block"), ("p,v", "(p, v) block")), strict=True):
+        for name in APPROXIMATIONS:
+            values = [r["missing_from_exact"][name][key]["norm"] / r["exact_vp"]["norm"] for r in results]
+            ax.plot(pressures, values, styles[name], color=colors[name], label=names[name])
+        ax.set_title(f"Left out of the exact Jacobian, {label}")
+        ax.set_ylabel(r"$\|S_{exact} - S\|_F \,/\, \|S_{exact}\|_F$")
+    for ax in axes:
+        ax.set_yscale("log")
+        ax.set_xlabel(xlabel)
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0].legend()
+    axes[2].text(
+        0.02,
+        0.02,
+        "the traction terms leave the mass rows as $J_0$ does",
+        transform=axes[2].transAxes,
+        fontsize="small",
+    )
+    fig.tight_layout()
+    fig.savefig(out_dir / "left_out_against_pressure.png", dpi=200)
+    plt.close(fig)
+
+    # The blocks of the terms of C against the pressure: the momentum terms in the rows of v, the mass term
+    # in those of p, in the columns of u_i and of u_f.
+    term_colors = {
+        "fluid inertia": "#9ca3af",
+        "mesh transport": "#7c3aed",
+        "fluid convection": "#d97706",
+        "fluid viscous": "#0891b2",
+        "pressure": "#c2410c",
+        "pressure traction T": "#2563eb",
+        "pressure - T": "#16a34a",
+        "mass": "#111827",
+    }
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4.5), sharey=True)
+    for ax, column in zip(axes, ("u_i", "u_f"), strict=True):
+        for name, color in term_colors.items():
+            row = "p" if name == "mass" else "v"
+            values = np.array([r["terms"][name][f"{row},{column}"] for r in results])
+            if values.max() < 1e-10:
+                continue
+            style = "--" if name in ("pressure traction T", "mass") else "-"
+            ax.plot(pressures, values, style, marker="o", ms=3, color=color, label=f"{name} ({row} rows)")
+        ax.set_yscale("log")
+        ax.set_xlabel(xlabel)
+        ax.set_title(f"Fluid ALE derivative C by term, columns of ${column}$")
+        ax.grid(True, which="both", alpha=0.3)
+    axes[0].set_ylabel("Frobenius norm of the block")
+    axes[0].legend(fontsize="small")
+    fig.tight_layout()
+    fig.savefig(out_dir / "fluid_ale_terms.png", dpi=200)
+    plt.close(fig)
+    print(f"Wrote {out_dir / 'left_out_against_pressure.png'} and {out_dir / 'fluid_ale_terms.png'}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--mesh", default="data/meshes/fsi2/mesh_sec.xdmf")
+    parser.add_argument("--initial-state-dir", default="output/snapshots/fsi2_simplified/t16.0000")
+    parser.add_argument("--t0", type=float, default=16.0, help="the time of the initial state, for the titles")
+    parser.add_argument("--dt", type=float, default=0.0025)
+    parser.add_argument("--outlet-pressure", type=float, default=0.0)
+    parser.add_argument("--pressure-shift", type=float, default=0.0)
+    parser.add_argument("--no-condense-solid", dest="condense_solid", action="store_false")
+    parser.add_argument("--no-plots", action="store_true")
+    parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--summarize", nargs="+", metavar="DIR")
+    parser.add_argument("--newton-variant", choices=NEWTON_VARIANTS)
+    parser.add_argument("--steps", type=int, default=3)
+    parser.add_argument("--snes-atol", type=float, default=1e-10)
+    args = parser.parse_args()
+    if args.summarize:
+        summarize(args.summarize, args.out_dir)
+    elif args.newton_variant:
+        run_newton(args)
+    else:
+        run(args)
+
+
+if __name__ == "__main__":
+    main()

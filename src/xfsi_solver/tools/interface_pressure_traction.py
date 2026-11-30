@@ -3,7 +3,8 @@
 # SPDX-License-Identifier: MIT
 
 """The interface pressure traction terms of the Jacobian of the solvers on the velocity and pressures only
-(fsi2_simplified, threeDfsi_simplified, fsi2_incompressible).
+(fsi2_simplified, threeDfsi_simplified, fsi2_incompressible), also used for the same approximate Jacobian
+in fsi2_harmonic_fulljacobian_initialguess, which has the displacement as an unknown.
 
 These solvers set the interface values of the fluid displacement u_f by the kinematic relation,
 u_f = u_f_old + dt * (theta * v + (1 - theta) * v_old), and their Jacobian is that of the residual with
@@ -66,18 +67,25 @@ def cofactor(u):
 
 
 def interface_pressure_traction_form(
-    dv, dt, theta, v, v_old, p, u_f, u_f_old, ds_interface, quadrature_degree: int | None = None
+    dv, dt, theta, v, v_old, p, u_f, u_f_old, ds_interface, quadrature_degree: int | None = None, weight=None
 ):
     """The interface pressure traction terms, as a form in the momentum rows, with the test function ``dv``:
     dt * theta * (-p) (cof(F(u_interface)) - cof(F(u_f))) N . dv over ``ds_interface``, the fluid side of the
     interface. They are zero wherever u_f holds the kinematic relation on the interface.
 
+    ``weight``, theta by default, is the factor in place of theta in front: the weight of the geometric
+    factor at the new time level in the pressure term of the residual, theta in the solvers that weight it
+    between the time levels, and 1 in a solver that takes it at the new level only. In u_interface the
+    factor stays theta, that of the kinematic relation.
+
     With ``quadrature_degree``, they are integrated with that quadrature degree, which makes their
     derivative an approximation of that of the pressure traction, cheaper to assemble at a low degree.
     Otherwise ``jacobian_blocks`` sets the degree UFL estimates for them, capped as the residual's."""
+    if weight is None:
+        weight = theta
     u_interface = u_f_old + dt * (theta * v + (1.0 - theta) * v_old)
     n = ufl.FacetNormal(ds_interface.ufl_domain())
-    form = dt * theta * ufl.inner(-p * (cofactor(u_interface) - cofactor(u_f)) * n, dv) * ds_interface
+    form = dt * weight * ufl.inner(-p * (cofactor(u_interface) - cofactor(u_f)) * n, dv) * ds_interface
     if quadrature_degree is None:
         return form
     return ufl.Form(
@@ -88,11 +96,12 @@ def interface_pressure_traction_form(
     )
 
 
-def jacobian_blocks(residual_blocks, unknowns, traction=None, max_quadrature_degree=None):
+def jacobian_blocks(residual_blocks, unknowns, traction=None, max_quadrature_degree=None, momentum_block=0):
     """The Jacobian blocks of ``residual_blocks`` with respect to ``unknowns``, with the interface pressure
-    traction terms ``traction`` (from ``interface_pressure_traction_form``, or None) added to the first,
-    momentum, block before differentiating. Unless its quadrature degree is set already, ``traction`` gets
-    it as the residual blocks do from ``fix_quadrature_degree``, with ``max_quadrature_degree``.
+    traction terms ``traction`` (from ``interface_pressure_traction_form``, or None) added to the momentum
+    block, the block ``momentum_block``, by default the first, before differentiating. Unless its quadrature
+    degree is set already, ``traction`` gets it as the residual blocks do from ``fix_quadrature_degree``,
+    with ``max_quadrature_degree``.
 
     dolfinx needs the facet integrals of a form to share their subdomain data, and the interface measure of
     ``traction`` has its own. The derivatives of the momentum row are therefore expanded, which drops the
@@ -101,10 +110,11 @@ def jacobian_blocks(residual_blocks, unknowns, traction=None, max_quadrature_deg
     if traction is None:
         return dolfinx.fem.forms.derivative_block(residual_blocks, unknowns)
     traction = fix_quadrature_degree(traction, max_quadrature_degree)
-    momentum, *others = dolfinx.fem.forms.derivative_block(
-        [residual_blocks[0] + traction, *residual_blocks[1:]], unknowns
-    )
-    return [[ufl.algorithms.expand_derivatives(block) for block in momentum], *others]
+    blocks = list(residual_blocks)
+    blocks[momentum_block] = blocks[momentum_block] + traction
+    jacobian = list(dolfinx.fem.forms.derivative_block(blocks, unknowns))
+    jacobian[momentum_block] = [ufl.algorithms.expand_derivatives(block) for block in jacobian[momentum_block]]
+    return jacobian
 
 
 def interface_pressure_traction_description(enabled: bool, quadrature_degree: int | None = None) -> str:
