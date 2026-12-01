@@ -32,6 +32,7 @@ from xfsi_solver.tools.interface_pressure_traction import (
     interface_pressure_traction_form,
     jacobian_blocks,
 )
+from xfsi_solver.tools.block_convergence import momentum_mass_convergence
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import theta_value
 from xfsi_solver.tools.qoi import (
@@ -263,6 +264,8 @@ def solve(
     mesh_motion_options=None,
     requires_v_sub_IS=False,
     newton_log_path=None,
+    snes_atol_momentum=None,
+    snes_atol_mass=None,
     predict_displacements=True,
     skip_dirichlet_lifting=True,
     snes_converged_reason_on=True,
@@ -384,6 +387,12 @@ def solve(
     Mooney-Rivlin coefficients ``c1`` and ``c2``, the mean inflow velocity ``U_bar``, and the channel
     height ``H``. ``newton_log_path`` has the blocks v, p and p_S. ``gamma_reassemble`` sets the
     Jacobian reuse, as in fsi2_simplified.
+
+    With ``snes_atol_momentum`` and ``snes_atol_mass`` both given, the Newton test is that of
+    ``xfsi_solver.tools.block_convergence.BlockConvergence`` instead of PETSc's, which compares the norm of the
+    whole residual with ``snes_atol``: the residual of the momentum equation (v) and the residuals of the mass
+    equations (p and p_S) are each held to their own absolute tolerance, since they are in different units. ``snes_rtol``
+    and ``snes_max_it`` still apply. With both None, the default, PETSc's test is used.
 
     Returns the statistics of the time steps of this run, the same on every rank: the wall time of the
     time loop, ``elapsed_time``, ``num_steps``, ``num_newton_iterations``, ``num_assemblies`` of the
@@ -1234,6 +1243,7 @@ def solve(
     if newton_log_path is not None:
         newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p", "p_S"]), comm, restart, t, dt_val)
         solver.setMonitor(newton_log)
+    block_convergence = momentum_mass_convergence(problem, ["v", "p", "p_S"], snes_atol_momentum, snes_atol_mass, comm)
 
     if not restart:
         # The start state has no previous step: its drag and lift are those of the start state
@@ -1302,6 +1312,11 @@ def solve(
     traction_description = interface_pressure_traction_description(
         interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
     )
+    newton_test_description = (
+        block_convergence.description()
+        if block_convergence is not None
+        else "PETSc's, ||R|| <= snes_atol or snes_rtol ||R_0||"
+    )
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
@@ -1317,6 +1332,7 @@ def solve(
             "  Solid stress: in terms of v, via u_s = u_s_old + dt * (theta * v + (1 - theta) * v_old)\n"
             "  Newton system: (v, p, p_S) only; u_s and the interface values of u_f set from v node by node,\n"
             "    and u_f by the mesh motion, after each linear solve\n"
+            f"  Newton test: {newton_test_description}\n"
             f"  Linear solve: {linear_solve_description}"
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Initial guess: {initial_guess_description}\n"
