@@ -8,7 +8,14 @@ import pytest
 import ufl
 from mpi4py import MPI
 
-from xfsi_solver.fsi.forms import FSIForms
+from xfsi_solver.fsi.forms import (
+    FSIForms,
+    IncompressibleMooneyRivlin,
+    MooneyRivlin3,
+    NavierStokes,
+    Stokes,
+    StVenantKirchhoff,
+)
 from xfsi_solver.fsi.materials import MR3_FSI2_MATCHED
 
 FLUID, SOLID = 1, 2
@@ -66,17 +73,38 @@ def setup(request):
     )
     p.interpolate(lambda x: 100.0 * x[0])
 
-    def forms(rho_f=1e3, rho_s=1e4, quadrature_degree=None, **material):
+    def forms(rho_f=1e3, rho_s=1e4, quadrature_degree=None, solid=None, fluid=None):
         measure = dx if quadrature_degree is None else dx(metadata={"quadrature_degree": quadrature_degree})
-        values = dict(rho_f=rho_f, nu_f=1e-3, rho_s=rho_s, mu_s=MU_S, lambda_s=LAMBDA_S, dt=DT, theta=THETA)
-        constants = {name: dolfinx.fem.Constant(mesh, value) for name, value in values.items()}
-        if "mooney_rivlin_3" in material:
-            material["mooney_rivlin_3"] = {
-                k: dolfinx.fem.Constant(mesh, val) for k, val in material["mooney_rivlin_3"].items()
-            }
-        return FSIForms(dv=dv, dp=dp, dx_fluid=measure(FLUID), dx_solid=measure(SOLID), **constants, **material)
+        if solid is None:
+            solid = StVenantKirchhoff(rho=rho_s, mu=MU_S, lambda_=LAMBDA_S)
+        if fluid is None:
+            fluid = NavierStokes(rho=rho_f, nu=1e-3)
+        fsi_forms = FSIForms(mesh, fluid=fluid, solid=solid, dt=DT, theta=THETA)
+        return Forms(fsi_forms, fsi_forms.terms({"v": dv, "p": dp}, measure(FLUID), measure(SOLID)))
 
     return forms, v, v_old, p, u_f, u_f_old, u_s_old
+
+
+class Forms:
+    """The FSIForms ``fsi_forms`` with the terms ``terms`` of the test functions of the fixture."""
+
+    def __init__(self, fsi_forms, terms):
+        self.fsi_forms, self.terms = fsi_forms, terms
+        self.dt, self.theta = fsi_forms.dt, fsi_forms.theta
+        self.dv, self.dp = terms.tests["v"], terms.tests["p"]
+        self.dx_fluid, self.dx_solid = terms.dx_fluid, terms.dx_solid
+        for name, constant in fsi_forms.constants.items():
+            setattr(self, name, constant)
+
+    def build_residual(self, v, v_old, p, u_f, u_f_old, u_s_old):
+        return self.fsi_forms.residual(self.terms, v, v_old, p, u_f, u_f_old, u_s_old)
+
+    def A_E_solid(self, u):
+        return self.terms.A_E_solid(u)
+
+
+def mooney_rivlin_3(rho_s=1e4, **changes):
+    return MooneyRivlin3.from_coefficients(rho_s, MR3 | changes)
 
 
 def assemble_momentum(residual):
@@ -91,7 +119,7 @@ def test_mooney_rivlin_3_residual_jacobian_in_v_through_the_condensed_displaceme
     momentum residual depends on v only through it, and the Taylor remainder ||R(v + h dv) - R(v) - h J dv||
     is O(h^2); with the stress cut off from v, J dv would vanish and the remainder be O(h)."""
     forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
-    fsi_forms = forms(solid_material="mooney_rivlin_3", mooney_rivlin_3=MR3 | {"C11": C11}, rho_f=0.0, rho_s=0.0)
+    fsi_forms = forms(solid=mooney_rivlin_3(rho_s=0.0, C11=C11), rho_f=0.0)
     residual = fsi_forms.build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
     direction = dolfinx.fem.Function(v.function_space)
     direction.interpolate(
@@ -119,38 +147,91 @@ def test_mooney_rivlin_3_residual_jacobian_in_v_through_the_condensed_displaceme
 def test_mooney_rivlin_3_c11_changes_the_solid_residual_at_finite_strain(setup):
     """At the finite deformation of the fixture, the third term changes the solid stress noticeably."""
     forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
-    with_c11 = assemble_momentum(forms(solid_material="mooney_rivlin_3", mooney_rivlin_3=MR3).A_E_solid(u_s_old))
-    without = assemble_momentum(
-        forms(solid_material="mooney_rivlin_3", mooney_rivlin_3=MR3 | {"C11": 0.0}).A_E_solid(u_s_old)
-    )
+    with_c11 = assemble_momentum(forms(solid=mooney_rivlin_3()).A_E_solid(u_s_old))
+    without = assemble_momentum(forms(solid=mooney_rivlin_3(C11=0.0)).A_E_solid(u_s_old))
     assert np.linalg.norm(with_c11 - without) > 0.01 * np.linalg.norm(without)
 
 
-def test_stvk_is_the_default_solid(setup):
+def test_mooney_rivlin_3_differs_from_stvk(setup):
     forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
-    default = assemble_momentum(forms().build_residual(v, v_old, p, u_f, u_f_old, u_s_old))
-    stvk = assemble_momentum(forms(solid_material="stvk").build_residual(v, v_old, p, u_f, u_f_old, u_s_old))
-    np.testing.assert_array_equal(default, stvk)
-    mr3 = assemble_momentum(
-        forms(solid_material="mooney_rivlin_3", mooney_rivlin_3=MR3).build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
-    )
-    assert not np.allclose(mr3, default)
+    stvk = assemble_momentum(forms().build_residual(v, v_old, p, u_f, u_f_old, u_s_old))
+    mr3 = assemble_momentum(forms(solid=mooney_rivlin_3()).build_residual(v, v_old, p, u_f, u_f_old, u_s_old))
+    assert not np.allclose(mr3, stvk)
 
 
 @pytest.mark.parametrize(
-    "material",
+    "coefficients",
     [
-        {"solid_material": "neo_hookean"},
-        {"solid_material": "mooney_rivlin_3"},
-        {"solid_material": "mooney_rivlin_3", "mooney_rivlin_3": {"C10": 0.0, "C01": 1.0, "C11": 0.0}},
-        {"mooney_rivlin_3": MR3},
+        {"C10": 0.0, "C01": 1.0, "C11": 0.0},
+        MR3 | {"D1": 0.0},
+        MR3 | {"C20": 1.0},
     ],
-    ids=["unknown", "no_coefficients", "no_D1", "coefficients_without_material"],
+    ids=["no_D1", "D1_zero", "unknown_coefficient"],
 )
-def test_fsi_forms_reject_an_inconsistent_material(setup, material):
-    forms = setup[0]
+def test_mooney_rivlin_3_rejects_inconsistent_coefficients(coefficients):
     with pytest.raises(ValueError):
-        forms(**material)
+        MooneyRivlin3.from_coefficients(1e4, coefficients)
+
+
+def test_stokes_drops_only_the_convection_of_v(setup):
+    """Stokes is Navier-Stokes without the convection of v: the difference of their residuals is the
+    convection term rho J grad(v) F^-1 v, theta-weighted, and the mesh transport -w is kept in both."""
+    forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
+    args = (v, v_old, p, u_f, u_f_old, u_s_old)
+    navier_stokes = forms(quadrature_degree=8)
+    stokes = forms(quadrature_degree=8, fluid=Stokes(rho=1e3, nu=1e-3))
+    difference = assemble_momentum(navier_stokes.build_residual(*args)) - assemble_momentum(
+        stokes.build_residual(*args)
+    )
+
+    def convection(v, u):
+        F = ufl.Identity(len(v)) + ufl.grad(u)
+        return ufl.inner(ufl.grad(v) * ufl.det(F) * ufl.inv(F) * v, stokes.dv)
+
+    f = stokes
+    expected = assemble_momentum(
+        DT * f.rho_f * (THETA * convection(v, u_f) + (1.0 - THETA) * convection(v_old, u_f_old)) * f.dx_fluid
+    )
+    assert np.linalg.norm(expected) > 0
+    np.testing.assert_allclose(difference, expected, rtol=1e-10, atol=1e-10 * np.abs(expected).max())
+
+    # With v = v_old = 0, only the transport by the mesh velocity remains, and it is the same in both
+    zero = dolfinx.fem.Function(v.function_space)
+    still = (zero, zero, p, u_f, u_f_old, u_s_old)
+    np.testing.assert_allclose(
+        assemble_momentum(navier_stokes.build_residual(*still)),
+        assemble_momentum(stokes.build_residual(*still)),
+        rtol=1e-13,
+        atol=1e-13,
+    )
+
+
+def test_incompressible_mooney_rivlin_adds_the_solid_pressure(setup):
+    """The incompressible solid has the unknown p_S, with the constraint det(F) = 1 in its own block, and is
+    stress free at rest: with u_s_old = 0, v = v_old = 0 and p_S = 0, its residual on the solid vanishes."""
+    forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
+    mesh = v.function_space.mesh
+    solid = IncompressibleMooneyRivlin(rho=1e4, c1=0.0, c2=2.5e5)
+    assert [unknown.name for unknown in solid.unknowns] == ["p_S"]
+    P_S = dolfinx.fem.functionspace(mesh, ("Lagrange", 1))
+    p_S = dolfinx.fem.Function(P_S)
+    V, P = v.function_space, p.function_space
+    dv, dp, dp_S = ufl.TestFunctions(ufl.MixedFunctionSpace(V, P, P_S))
+    fsi_forms = FSIForms(mesh, fluid=NavierStokes(rho=1e3, nu=1e-3), solid=solid, dt=DT, theta=THETA)
+    dx = ufl.Measure("dx", domain=mesh, subdomain_data=forms().terms.dx_solid.subdomain_data())
+    terms = fsi_forms.terms({"v": dv, "p": dp, "p_S": dp_S}, dx(FLUID), dx(SOLID))
+    zero = dolfinx.fem.Function(V)
+
+    def blocks(*args):
+        residual = fsi_forms.residual(terms, *args, extra={"p_S": p_S})
+        return [dolfinx.fem.assemble_vector(dolfinx.fem.form(b)).array.copy() for b in ufl.extract_blocks(residual)]
+
+    # At rest: zero residual in every block
+    for block in blocks(zero, zero, dolfinx.fem.Function(P), zero, zero, zero):
+        np.testing.assert_allclose(block, 0.0, atol=1e-10)
+    # Deformed: the constraint block is det(F) - 1 of the condensed displacement, nonzero
+    constraint = blocks(v, v_old, p, u_f, u_f_old, u_s_old)[2]
+    assert np.linalg.norm(constraint) > 0
 
 
 def reference_residual(f, v, v_old, p, u_f, u_f_old, u_s_old):

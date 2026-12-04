@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import dolfinx
 import dolfinx.fem.petsc
 import numpy as np
@@ -6,7 +8,6 @@ import ufl
 from mpi4py import MPI
 from petsc4py import PETSc
 
-from xfsi_solver.fsi.forms import FSIForms
 from xfsi_solver.tools.interface_pressure_traction import (
     check_interface_pressure_traction_jacobian,
     cofactor,
@@ -72,19 +73,8 @@ def state():
     def constant(value):
         return dolfinx.fem.Constant(mesh, value)
 
-    forms = FSIForms(
-        dv=ufl.TestFunction(V),
-        dp=ufl.TestFunction(P),
-        dx_fluid=ufl.dx,
-        dx_solid=ufl.dx,
-        rho_f=constant(1.0e3),
-        nu_f=constant(1.0e-3),
-        rho_s=constant(1.0e4),
-        mu_s=constant(5.0e5),
-        lambda_s=constant(2.0e6),
-        dt=constant(DT),
-        theta=constant(THETA),
-    )
+    # The test function and the constants of the traction terms, as the solvers pass them
+    forms = SimpleNamespace(dv=ufl.TestFunction(V), dt=constant(DT), theta=constant(THETA))
     ds = ufl.Measure("ds", domain=mesh)
     return {"forms": forms, "v": v, "v_old": v_old, "p": p, "u_f": u_f, "u_f_old": u_f_old, "ds": ds}
 
