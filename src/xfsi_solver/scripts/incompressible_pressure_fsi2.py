@@ -13,7 +13,7 @@ for a uniform pressure: P0 times the integral of cof(F) : grad(dv) over fluid an
 integral, whose interface parts have opposite normals. fsi2_incompressible's Jacobian, J_0, keeps the
 solid's derivative and drops the fluid's, so the cancellation fails there.
 
-``PressureRecorder``, the ``jacobian_callback``, records at Newton iteration ``at_iteration`` of the
+``PressureRecorder``, called after every assembly of the Jacobian, records at Newton iteration ``at_iteration`` of the
 steps ``sample_steps`` the Frobenius norms of the pressure geometry derivatives, with the columns of
 the interface velocity dofs: K_f S, of the fluid term through the interface mesh displacement; K_s, of
 the solid term; and their sum, at the state's pressures and at a unit pressure in both. After the run it
@@ -34,14 +34,21 @@ import numpy as np
 from mpi4py import MPI
 from petsc4py import PETSc
 
+from xfsi_solver.fsi.time_loop import run_time_loop
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
-from xfsi_solver.solvers.fsi2_incompressible import solve
+from xfsi_solver.research.exact_jacobian import (
+    attach_exact_jacobian,
+    attach_fluid_ale_derivative,
+    attach_jacobian_callback,
+)
+from xfsi_solver.solvers.fsi2_incompressible import build_problem
 
-# The keyword arguments of fsi2_incompressible.solve for each Jacobian
+# The keyword arguments of fsi2_incompressible.solve for each Jacobian; "full" also gets the exact Jacobian
+# of xfsi_solver.research.exact_jacobian
 MODES = {
     "J_0": {},
     "interface_ale": {"interface_ale": True},
-    "full": {"interface_ale": True, "exact_jacobian": True},
+    "full": {"interface_ale": True},
     "traction": {"interface_pressure_traction_jacobian": True},
 }
 DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
@@ -61,8 +68,22 @@ def solver_options(mode: str, snes_rtol: float = 1e-10, snes_max_it: int = 40, s
     return options
 
 
+def run_mode(mode: str, recorder, **solve_kwargs) -> dict:
+    """Run fsi2_incompressible with the Jacobian of ``mode`` and the arguments ``solve_kwargs`` of its
+    ``solve``, with ``recorder(snes, data)`` called after every assembly of the Jacobian (see
+    ``xfsi_solver.research.exact_jacobian.attach_jacobian_callback``). Returns the statistics of the run."""
+    p = build_problem(**(solve_kwargs | MODES[mode]))
+    fluid_ale = attach_fluid_ale_derivative(p.newton)
+    attach_jacobian_callback(p.newton, fluid_ale, recorder)
+    if mode == "full":
+        attach_exact_jacobian(p.newton, fluid_ale)
+    return run_time_loop(
+        p.domain, p.fields, p.forms, p.displacements, p.newton, p.qois, p.run, before_step=p.before_step
+    )
+
+
 class PressureRecorder:
-    """The ``jacobian_callback`` of the module docstring; ``records`` gets one dict per sample."""
+    """The recorder of the module docstring; ``records`` gets one dict per sample."""
 
     def __init__(self, records: list, sample_steps, at_iteration: int = 2):
         self.records = records
@@ -150,7 +171,9 @@ def main():
     stem = args.out.removesuffix(".json")
     records = []
     recorder = PressureRecorder(records, args.sample_steps)
-    stats = solve(
+    stats = run_mode(
+        args.mode,
+        recorder,
         mesh_path=args.mesh,
         T=args.t0 + args.steps * args.dt,
         dt_val=args.dt,
@@ -162,8 +185,6 @@ def main():
         gamma_reassemble=None,
         outlet_pressure=args.outlet_pressure,
         outlet_pressure_ramp=args.outlet_pressure_ramp,
-        **MODES[args.mode],
-        jacobian_callback=recorder,
     )
     recorder.write_state(f"{stem}_state_rank{MPI.COMM_WORLD.rank}.npz")
     if MPI.COMM_WORLD.rank == 0:
