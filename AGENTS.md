@@ -32,6 +32,7 @@ from git history (`git show 32bd021:notes/<path>`).
   that failed, a pitfall, a run worth finding again), commit the code under test, then write one file per finding
   to `~/fsi-library/inbox/` as described in `~/fsi-library/inbox/README.md`.
 - Don't edit the library's pages and don't commit there; a librarian merges the inbox.
+- Never cite an inbox entry (its file name) in code, commit messages or pull requests: it is deleted when merged.
 - Code comments and docstrings in this repository must stay self-contained, since this repository is public and the
   library is not. Don't cite the library from them.
 
