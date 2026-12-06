@@ -16,8 +16,8 @@ from xfsi_solver.fsi.materials import MR3_FSI2_MATCHED, MR3_FSI2_MATCHED_C11_0
 from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, harmonic_mesh_motion
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS, DEFAULT_ITERATIVE_SOLVER_OPTIONS
 from xfsi_solver.solvers import fsi2_biharmonic_mixed
-from xfsi_solver.solvers import fsi2_simplified as fsi2_simplified_module
 from xfsi_solver.solvers.fsi2_simplified import solve
+from xfsi_solver.tools import qoi as qoi_module
 from xfsi_solver.tools import vtkhdf
 from xfsi_solver.tools.newton_log import read_newton_log
 from xfsi_solver.tools.qoi import DET_F_QOI_HEADER
@@ -568,7 +568,7 @@ def test_fsi2_simplified_rejects_an_inconsistent_material(output_dirs, material)
 def test_fsi2_simplified_stops_on_an_inverted_fluid_mesh(output_dirs, monkeypatch, solid_material):
     """A fluid mesh with det(F) <= 0 stops the run with either solid material, after the QoI row that shows it
     is written. The measurement of the fluid mesh is made to report an inverted cell from the second step on."""
-    original = fsi2_simplified_module.deformation_jacobian_range
+    original = qoi_module.deformation_jacobian_range
     measures = []
 
     def deformation_jacobian_range(u, cells, *args, **kwargs):
@@ -585,7 +585,7 @@ def test_fsi2_simplified_stops_on_an_inverted_fluid_mesh(output_dirs, monkeypatc
 
         return fluid_measure
 
-    monkeypatch.setattr(fsi2_simplified_module, "deformation_jacobian_range", deformation_jacobian_range)
+    monkeypatch.setattr(qoi_module, "deformation_jacobian_range", deformation_jacobian_range)
     material = {"solid_material": solid_material}
     if solid_material == "mooney_rivlin_3":
         material["mooney_rivlin_3"] = MR3_FSI2_MATCHED
