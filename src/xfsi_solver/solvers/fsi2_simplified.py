@@ -171,12 +171,13 @@ def solve(
     equations (p) are each held to their own absolute tolerance, since they are in different units. ``snes_rtol``
     and ``snes_max_it`` still apply. With both None, the default, PETSc's test is used.
 
-    Returns the statistics of the time steps of this run of ``xfsi_solver.fsi.time_loop.run_time_loop``, the
-    same on every rank: the wall time of the time loop, ``elapsed_time``, ``num_steps``,
-    ``num_newton_iterations``, ``num_linear_iterations``, ``num_assemblies`` of the Jacobian, the Newton
-    iterations, Jacobian assemblies, linear iterations and wall time of each step, ``iterations_per_step``,
-    ``assemblies_per_step``, ``linear_iterations_per_step`` and ``step_times``, and the (minimum, maximum) of
-    J of each step in the solid, ``J_solid_per_step``, and on the fluid mesh, ``J_fluid_per_step``.
+    Returns the statistics of the time steps of this run of ``xfsi_solver.fsi.time_loop.run_time_loop``: the
+    wall time of the time loop, ``elapsed_time``, ``num_steps``, ``num_newton_iterations``,
+    ``num_linear_iterations``, ``num_assemblies`` of the Jacobian, the Newton iterations, Jacobian assemblies,
+    linear iterations and wall time of each step, ``iterations_per_step``, ``assemblies_per_step``,
+    ``linear_iterations_per_step`` and ``step_times``, and the (minimum, maximum) of J of each step in the
+    solid, ``J_solid_per_step``, and on the fluid mesh, ``J_fluid_per_step``. The counts and J are the same
+    on every rank; the wall times are those of each rank.
 
     With ``skip_dirichlet_lifting=True``, the residual is assembled without lifting the Dirichlet
     conditions of v, and every Newton iterate holds their values exactly, by

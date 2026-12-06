@@ -99,11 +99,12 @@ def run_time_loop(
     det(F) <= 0 has passed through itself, and a fluid mesh with det(F) <= 0 has inverted cells, on which the
     ALE terms change sign without failing. A Newton solve that does not converge raises ``RuntimeError``.
 
-    Returns the statistics of the time steps of this run, the same on every rank: the wall time of the time
-    loop, ``elapsed_time``, ``num_steps``, ``num_newton_iterations``, ``num_linear_iterations``,
-    ``num_assemblies`` of the Jacobian, and per step ``iterations_per_step``, ``assemblies_per_step``,
-    ``linear_iterations_per_step``, ``step_times``, and, if measured, the (minimum, maximum) of J in the solid,
-    ``J_solid_per_step``, and on the fluid mesh, ``J_fluid_per_step``.
+    Returns the statistics of the time steps of this run: the wall time of the time loop, ``elapsed_time``,
+    ``num_steps``, ``num_newton_iterations``, ``num_linear_iterations``, ``num_assemblies`` of the Jacobian,
+    and per step ``iterations_per_step``, ``assemblies_per_step``, ``linear_iterations_per_step``,
+    ``step_times``, and, if measured, the (minimum, maximum) of J in the solid, ``J_solid_per_step``, and on
+    the fluid mesh, ``J_fluid_per_step``. The counts and J are the same on every rank; the wall times are
+    those of each rank.
     """
     mesh, comm, dt = domain.mesh, domain.mesh.comm, run.dt
     f = fields
