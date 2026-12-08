@@ -37,7 +37,10 @@ interface ALE Jacobian block lower triangular in (v, p), u_s, u_i, u_f. "exact" 
 displacement groups, the exact Jacobian of (v, p) with the displacements as functions of v. It is dense
 between the fluid rows and the solid velocity columns, as the mesh motion extends the interface into the
 fluid. For each approximation the script reports what it leaves out of the exact Jacobian, and the
-blocks of each term of C.
+blocks of each term of C. The approximations have no (v, p) x u_f block, so their Schur complement into
+(v, p) is their (v, p) block after the condensation of u_s and u_i; these, the exact one and what each leaves
+out are also given ("_split" in ``analysis.json`` and the plots) with v split by node into v_s (solid cells
+off the interface), v_i (interface) and v_f (the others).
 
 With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
 the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
@@ -353,6 +356,21 @@ class Analysis:
 
         exact_vp, vp_rows = vp_aij(S_exact, ["v", "p"])
         exact_vp = _filtered(exact_vp, removed, "exact", scale)
+        # The rows of v split by node, in the layout of the (v, p) matrices: v_s on the solid cells off the
+        # interface, v_i on the interface and v_f the others. The v block keeps the order of the rows of v
+        # in the Jacobian, as the nest does.
+        v_J = nest_view.index_sets[nest_view.names.index("v")].getIndices()
+        at = {g: np.searchsorted(v_J, nest_view.data["v_rows"][g]) for g in ("u_s", "u_int")}
+        in_v_f = np.ones(len(v_J), dtype=bool)
+        in_v_f[at["u_s"]] = in_v_f[at["u_int"]] = False
+        split_rows = {
+            "v_s": np.sort(vp_rows["v"][at["u_s"]]),
+            "v_i": np.sort(vp_rows["v"][at["u_int"]]),
+            "v_f": vp_rows["v"][in_v_f],
+            "p": vp_rows["p"],
+        }
+        result["exact_vp_split"] = _block_table(exact_vp, split_rows)
+        result["schur_vp_split"] = {}
         result["exact_vp"] = {"norm": exact_vp.norm(), "nonzeros": int(count_nonzeros([[exact_vp]]))}
         result["condensed_vp"] = {}
         result["missing_from_exact"] = {}
@@ -362,15 +380,20 @@ class Analysis:
             sub = _filtered(sub, removed, f"condensed_{name}", scale)
             condensed_vp[name] = sub
             result["condensed_vp"][name] = {"norm": sub.norm(), "nonzeros": int(count_nonzeros([[sub]]))}
+            # The Schur complement into (v, p) of each approximation: its (v, p) block once u_s and u_i are
+            # condensed out, since its (v, p) x u_f block is zero
+            result["schur_vp_split"][name] = _block_table(sub, split_rows)
             if name != "J_c":
                 difference = exact_vp.duplicate(copy=True)
                 difference.axpy(-1.0, sub, structure=DIFFERENT)
                 difference = _filtered(difference, removed, f"missing_{name}", scale)
                 table = _block_table(difference, vp_rows)
                 table["total"] = {"norm": difference.norm(), "relative": difference.norm() / exact_vp.norm()}
+                table["split"] = _block_table(difference, split_rows)
                 result["missing_from_exact"][name] = table
                 if name == "interface_ale":
                     self._plot_vp(difference, vp_rows, "missing_interface_ale", "Exact minus interface ALE")
+                self._plot_vp(difference, split_rows, f"split_missing_{name}", f"Exact minus {TITLES[name]}")
                 difference.destroy()
         result["exact_vp_blocks"] = _block_table(exact_vp, vp_rows)
 
@@ -381,6 +404,7 @@ class Analysis:
         for name, mat in kinematic.items():
             self._plot(mat, groups, f"kinematic_{name}", f"{TITLES[name]}, $u_s$ and $u_i$ condensed")
         self._plot_vp(exact_vp, vp_rows, "exact", TITLES["exact"])
+        self._plot_vp(exact_vp, split_rows, "split_exact", TITLES["exact"])
 
         for obj in (
             *matrices.values(),
@@ -413,7 +437,9 @@ class Analysis:
             return
         from xfsi_solver.tools.matrix_blocks import plot_matrix_blocks
 
-        plot_matrix_blocks(mat, {label: ([rows["v"], rows["p"]], ["$v$", "$p$"])}, title, self.out_dir, self.time)
+        names = list(rows)
+        labels = [f"${n[0]}_{n[2]}$" if "_" in n else f"${n}$" for n in names]
+        plot_matrix_blocks(mat, {label: ([rows[n] for n in names], labels)}, title, self.out_dir, self.time)
 
 
 def contraction(J: PETSc.Mat, J_approx: PETSc.Mat, iterations: int = 60, seed: int = 0) -> float:
