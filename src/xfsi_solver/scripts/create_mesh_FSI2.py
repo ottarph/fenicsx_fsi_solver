@@ -19,6 +19,8 @@ def create_mesh(
     second_order: bool = True,
     solid_refinement: float = 1.0,
     refinements: int = 0,
+    tip_refinement: float = 1.0,
+    tip_refinement_radius: float = 0.02,
     path: str | None = None,
 ):
     """Generate the FSI2 benchmark mesh (solid flag + ALE fluid domain) and
@@ -52,6 +54,14 @@ def create_mesh(
         second order, so the refined meshes are nested in the unrefined one and the new nodes on
         curved boundaries lie on the geometry. With a count other than 0, "_ref<count>" is appended
         to the output filename.
+    tip_refinement:
+        Divide the element size at the two corners of the free end of the solid by this factor. The
+        size grows linearly with the distance from the nearer corner, back to the size near the solid
+        at ``tip_refinement_radius``. The fluid sees these corners as re-entrant, where the velocity
+        gradient is singular. With a factor other than 1, "_tip<factor>x" is appended to the output
+        filename.
+    tip_refinement_radius:
+        The distance from the corners within which ``tip_refinement`` refines.
     path:
         Write the mesh here instead of to the path built from the options.
     """
@@ -216,13 +226,41 @@ def create_mesh(
 
     gmsh.model.occ.synchronize()
 
+    size_fields = []
     if solid_refinement != 1.0:
         # A size field on the solid and its boundary, instead of point sizes, which would also
         # refine the left obstacle arc, since its end points are corners of the solid.
         solid_size_field = gmsh.model.mesh.field.add("Constant")
         gmsh.model.mesh.field.setNumbers(solid_size_field, "SurfacesList", solid_tags)
         gmsh.model.mesh.field.setNumber(solid_size_field, "VIn", resolution_close / solid_refinement)
-        gmsh.model.mesh.field.setAsBackgroundMesh(solid_size_field)
+        size_fields.append(solid_size_field)
+
+    if tip_refinement != 1.0:
+        tip_points = [
+            point_tag
+            for _, point_tag in gmsh.model.getEntities(dim=0)
+            if np.allclose(gmsh.model.getValue(0, point_tag, []), [flag_right, flag_top, 0.0], atol=1e-8)
+            or np.allclose(gmsh.model.getValue(0, point_tag, []), [flag_right, flag_bot, 0.0], atol=1e-8)
+        ]
+        assert len(tip_points) == 2
+        tip_distance_field = gmsh.model.mesh.field.add("Distance")
+        gmsh.model.mesh.field.setNumbers(tip_distance_field, "PointsList", tip_points)
+        tip_size_field = gmsh.model.mesh.field.add("Threshold")
+        gmsh.model.mesh.field.setNumber(tip_size_field, "InField", tip_distance_field)
+        gmsh.model.mesh.field.setNumber(tip_size_field, "SizeMin", resolution_close / tip_refinement)
+        gmsh.model.mesh.field.setNumber(tip_size_field, "SizeMax", resolution_close)
+        gmsh.model.mesh.field.setNumber(tip_size_field, "DistMin", 0.0)
+        gmsh.model.mesh.field.setNumber(tip_size_field, "DistMax", tip_refinement_radius)
+        # Outside the radius, leave the sizes to the points
+        gmsh.model.mesh.field.setNumber(tip_size_field, "StopAtDistMax", 1)
+        size_fields.append(tip_size_field)
+
+    if len(size_fields) == 1:
+        gmsh.model.mesh.field.setAsBackgroundMesh(size_fields[0])
+    elif len(size_fields) > 1:
+        min_field = gmsh.model.mesh.field.add("Min")
+        gmsh.model.mesh.field.setNumbers(min_field, "FieldsList", size_fields)
+        gmsh.model.mesh.field.setAsBackgroundMesh(min_field)
 
     gmsh.model.occ.addPoint(E_2_left, 0.0, 0.0, meshSize=resolution_far)
     gmsh.model.occ.addPoint(E_2_left, H, 0.0, meshSize=resolution_far)
@@ -304,7 +342,7 @@ def create_mesh(
 
     mesh_path = Path(
         path
-        or f"data/meshes/fsi2/mesh{'_quad' if quads else ''}{'_ssq' if semi_structured_quad else ''}{'_fine' if fine else ''}{'_sec' if second_order else ''}{'_coarse' if coarse else ''}{f'_solid{solid_refinement:g}x' if solid_refinement != 1.0 else ''}{f'_ref{refinements}' if refinements else ''}.xdmf"
+        or f"data/meshes/fsi2/mesh{'_quad' if quads else ''}{'_ssq' if semi_structured_quad else ''}{'_fine' if fine else ''}{'_sec' if second_order else ''}{'_coarse' if coarse else ''}{f'_solid{solid_refinement:g}x' if solid_refinement != 1.0 else ''}{f'_ref{refinements}' if refinements else ''}{f'_tip{tip_refinement:g}x' if tip_refinement != 1.0 else ''}.xdmf"
     )
 
     from dolfinx.io import XDMFFile
