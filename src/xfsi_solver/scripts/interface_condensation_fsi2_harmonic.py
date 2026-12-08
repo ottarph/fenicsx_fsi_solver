@@ -688,7 +688,10 @@ class DennisMore:
     group, |J_c s_k|, and for each approximation |D s_k| by row group (v_s, v_i, v_f, p) and, as a
     check, its difference from the sum of the terms; and for each term of C (``FLUID_ALE_TERMS``,
     with the pressure traction T and the pressure term without it) the norms by row group of its
-    action through the u_i columns and through the u_f columns. Collective."""
+    action through the u_i columns and through the u_f columns. Each record also holds the norms by group of
+    the exact Newton step on the same residual, z_k = -J_c^-1 F_k (MUMPS LU of J_c at x_k), as
+    "newton_step", and of s_k - z_k as "step_error": how far B moves each group against how far J_c would,
+    for the same residual. Collective."""
 
     def __init__(self, variant: str):
         if variant not in NEWTON_VARIANTS:
@@ -733,6 +736,16 @@ class DennisMore:
             "C": {name: m.duplicate(copy=True) for name, m in nest_view.data["fluid_ale"].assemble().items()},
             "T": nest_view.data["pressure_traction"].assemble()["pressure traction"].duplicate(copy=True),
         }
+        # The exact Newton step on the same residual
+        from xfsi_solver.tools.condensation import _lu
+
+        ksp = _lu(pending["J_c"])
+        F = snes.getFunction()[0].copy()
+        F.scale(-1.0)
+        pending["z"] = F.duplicate()
+        ksp.solve(F, pending["z"])
+        for obj in (ksp, F):
+            obj.destroy()
         if self.variant in ("J_0", "traction"):
             zero_entries(J, self.fluid_rows, self.displacement)
             if self.variant == "traction":
@@ -744,7 +757,8 @@ class DennisMore:
 
     def _discard(self) -> None:
         if self.pending is not None:
-            for obj in (self.pending["x"], self.pending["J_c"], *self.pending["C"].values(), self.pending["T"]):
+            pending = self.pending
+            for obj in (pending["x"], pending["J_c"], *pending["C"].values(), pending["T"], pending["z"]):
                 obj.destroy()
             self.pending = None
 
@@ -836,6 +850,13 @@ class DennisMore:
         if self.variant != "full":
             y.axpy(-1.0, D_s[self.variant])
         record["B_s"] = y.norm()
+        groups = ("v_s", "v_i", "v_f", "p", "u_s", "u_i", "u_f")
+        z = pending["z"]
+        record["newton_step"] = {"all": z.norm(), **self._norms(z, groups)}
+        error = s.copy()
+        error.axpy(-1.0, z)
+        record["step_error"] = {"all": error.norm(), **self._norms(error, groups)}
+        error.destroy()
         self.records.append(record)
         for obj in (s, s_i, s_f, s_u, y, direct, *actions.values(), *D_s.values()):
             obj.destroy()
@@ -845,8 +866,7 @@ class DennisMore:
 def run_newton(args) -> None:
     """``--steps`` steps with Newton on the Jacobian ``args.newton_variant``, with the Newton log only, or
     with ``args.dennis_more`` the Jacobian made from the full one by ``DennisMore``, whose records go to
-    ``dennis_more.json``."""
-    from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import solve
+    ``dennis_more.json``, also when Newton fails."""
     from xfsi_solver.tools.condensation import J_0_jacobian_hook
 
     out_dir = Path(args.out_dir)
@@ -863,6 +883,24 @@ def run_newton(args) -> None:
             "traction": {"interface_pressure_traction_jacobian": True},
             "interface_ale": {"interface_ale": True},
         }[args.newton_variant]
+    try:
+        _solve_newton(args, out_dir, options)
+    finally:
+        if args.dennis_more and MPI.COMM_WORLD.rank == 0:
+            result = {
+                "variant": args.newton_variant,
+                "outlet_pressure": args.outlet_pressure,
+                "dt": args.dt,
+                "t0": args.t0,
+                "records": dennis_more.records,
+            }
+            (out_dir / "dennis_more.json").write_text(json.dumps(result, indent=1))
+            print(f"Wrote {out_dir / 'dennis_more.json'}")
+
+
+def _solve_newton(args, out_dir: Path, options: dict) -> None:
+    from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import solve
+
     solve(
         mesh_path=args.mesh,
         T=args.t0 + args.steps * args.dt,
@@ -881,16 +919,6 @@ def run_newton(args) -> None:
         snes_max_it=args.snes_max_it,
         **options,
     )
-    if args.dennis_more and MPI.COMM_WORLD.rank == 0:
-        result = {
-            "variant": args.newton_variant,
-            "outlet_pressure": args.outlet_pressure,
-            "dt": args.dt,
-            "t0": args.t0,
-            "records": dennis_more.records,
-        }
-        (out_dir / "dennis_more.json").write_text(json.dumps(result, indent=1))
-        print(f"Wrote {out_dir / 'dennis_more.json'}")
 
 
 def summarize(directories, out_dir: Path) -> None:
