@@ -47,6 +47,12 @@ interface velocity v_i whose spectral radius is its contraction factor, split by
 move per unit residual that the exact Jacobian makes for each part and term, and a test of the relabelling
 of the velocity by the interior mesh motion (``Analysis._loop_gain``).
 
+With ``--corner-patches R ...`` (in metres), the loop gain is also given for interface ALE with the
+derivative C kept in the columns of the interior mesh nodes within R of either tip corner of the beam,
+"corner_patch_<R in mm>mm": what it leaves out is the u_f part of C on the nodes farther away. Near a
+corner of the beam the exact Jacobian's dependence on the mesh motion is singular, so these test how much
+of interface ALE's loop gain comes from the nodes around the corners.
+
 With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
 the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
 solid does not carry the extra load, but whose Jacobian differs from that at the solution only by P_s
@@ -110,6 +116,8 @@ DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 DROP_RTOL = 1e-14
 #: The number of eigenvectors of the loop gain K kept for each approximation, those of largest |lambda|
 NUM_MODES = 4
+#: The tip corners of the beam of FSI2, in the reference configuration
+CORNERS = np.array([[0.6, 0.19], [0.6, 0.21]])
 
 
 def _nodal(nest_view: NestView, mat: PETSc.Mat) -> PETSc.Mat:
@@ -196,8 +204,16 @@ class Analysis:
     """The ``jacobian_callback``: does nothing in the Newton iterations, and analyses the Jacobian in the
     call after the solve, which ``plot_matrices`` makes at the final state, when the SNES has converged."""
 
-    def __init__(self, out_dir: Path, condense_solid: bool, plot: bool = True, pressure_shift: float = 0.0):
+    def __init__(
+        self,
+        out_dir: Path,
+        condense_solid: bool,
+        plot: bool = True,
+        pressure_shift: float = 0.0,
+        corner_patches: tuple[float, ...] = (),
+    ):
         self.out_dir = Path(out_dir)
+        self.corner_patches = tuple(corner_patches)
         self.pressure_shift = pressure_shift
         self.shifted = False
         self.condense_solid = condense_solid
@@ -406,9 +422,23 @@ class Analysis:
                 self._plot_vp(difference, split_rows, f"split_missing_{name}", f"Exact minus {TITLES[name]}")
                 missing[name] = difference
         result["exact_vp_blocks"] = _block_table(exact_vp, vp_rows)
-        result["missing_by_term"], pieces, relabelled = self._missing_by_term(
+        result["missing_by_term"], pieces, relabelled, patches = self._missing_by_term(
             nest_view, matrices["J_c"], C, T, missing, split_rows, removed, scale
         )
+        # Interface ALE with C kept on the interior nodes around the tip corners: S_B = S_exact - L_R
+        if patches:
+            result["corner_patches"] = {}
+        for radius, (L_R, patch_nodes) in patches.items():
+            name = f"corner_patch_{radius * 1e3:g}mm"
+            missing[name] = L_R
+            condensed_vp[name] = exact_vp.duplicate(copy=True)
+            condensed_vp[name].axpy(-1.0, L_R, structure=DIFFERENT)
+            result["corner_patches"][name] = {
+                "radius": radius,
+                "patch_nodes": patch_nodes,
+                # against what interface ALE leaves out, which it is with no nodes in the patch
+                "missing_against_interface_ale": _relative(L_R, missing["interface_ale"]),
+            }
         # Where each row of the (v, p) matrices is, for the modes of the loop gain: the node and component of
         # each row of v, as the rows of v come node by node on each rank, and the dof of each row of p
         locations = None
@@ -471,8 +501,11 @@ class Analysis:
         themselves. Returns the block tables (``_block_table``) by part ("u_i", "u_f", and "both", the
         sum), term ("pressure traction T" and "pressure - T" too) and block; the pieces by (part, term),
         over (v, p); and, when the solver gives the relabelling G, G X[u_f] and J_c G X[u_f] over (v, p)
-        (``_loop_gain``) for G from averaged nodal gradients and from one cell per node, or None. The
-        caller destroys the pieces and these."""
+        (``_loop_gain``) for G from averaged nodal gradients and from one cell per node, or None; and, for
+        each radius R of ``corner_patches`` (one rank only), what interface ALE with C kept on the interior
+        nodes within R of a tip corner leaves out, -C[:, u_f] D_R X[u_f] over (v, p) with D_R the diagonal
+        that zeroes the nodes in the patch, and the number of those nodes. The caller destroys the pieces
+        and these."""
         comm = J_c.getComm()
         index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
         E, X = displacement_extension(nest_view, J_c)
@@ -491,6 +524,33 @@ class Analysis:
             position_is = PETSc.IS().createGeneral(positions.astype(PETSc.IntType), comm=comm)
             parts[part] = (index_sets[group], X.createSubMatrix(position_is, cols_all))
             position_is.destroy()
+
+        patches = {}
+        if self.corner_patches and "coordinates" in nest_view.data and comm.getSize() == 1:
+            # The node of each row of u: the u block of the Jacobian holds the nodes of V in order, node by node
+            displacement = np.concatenate([index_sets[g].getIndices() for g in ("u_s", "u_int", "u_f")])
+            u_start = displacement.min()
+            assert displacement.max() - u_start + 1 == len(displacement)
+            coordinates = nest_view.data["coordinates"]["V"]
+            u_f_is, X_f = parts["u_f"]
+            nodes = (u_f_is.getIndices() - u_start) // coordinates.shape[1]
+            distance = np.linalg.norm(coordinates[nodes][:, None, :] - CORNERS[None], axis=2).min(axis=1)
+            total = _sum(C.values())
+            C_f = total.createSubMatrix(rows_all, u_f_is)
+            total.destroy()
+            for radius in self.corner_patches:
+                outside = X_f.createVecLeft()
+                outside.array[:] = distance > radius
+                X_out = X_f.duplicate(copy=True)
+                X_out.diagonalScale(L=outside)
+                product = C_f.matMult(X_out)
+                product.scale(-1.0)
+                piece = product.createSubMatrix(vp_is, vp_is)
+                patch_nodes = len(np.unique(nodes[distance <= radius]))
+                patches[radius] = (_filtered(piece, removed, f"corner_patch_{radius:g}", scale), patch_nodes)
+                for obj in (outside, X_out, product):
+                    obj.destroy()
+            C_f.destroy()
 
         terms = dict(C)
         terms["pressure traction T"] = T
@@ -547,7 +607,7 @@ class Analysis:
             obj.destroy()
         for _, X_part in parts.values():
             X_part.destroy()
-        return result, pieces, relabelled
+        return result, pieces, relabelled, patches
 
     def _loop_gain(
         self, condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, terms, contraction, locations=None
@@ -640,6 +700,8 @@ class Analysis:
             "traction": {"u_i": [("u_i", t) for t in kept_pressure], "u_f": [("u_f", t) for t in kept_pressure]},
             "interface_ale": {"u_f": [("u_f", t) for t in terms]},
         }
+        # The corner patches, with no split into parts
+        schemes.update({name: {} for name in missing if name not in schemes})
         result = {"n_v_i": int(mpi.allreduce(len(split_rows["v_i"]))), "schemes": {}}
         modes = {}
         relabelling_columns = None
@@ -656,7 +718,7 @@ class Analysis:
             L_x = stacked(P) @ x
             entry = {
                 "rho_K": float(np.abs(eigenvalues[order[0]])),
-                "contraction": contraction[name],
+                "contraction": contraction.get(name),
                 "eigenvalues": [[float(e.real), float(e.imag)] for e in eigenvalues[order[:8]]],
                 "norm2_K": norm2(K),
                 "norm2_L": norm2(stacked(P)),
@@ -925,7 +987,13 @@ def run(args) -> None:
     if comm.rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
     comm.barrier()
-    analysis = Analysis(out_dir, args.condense_solid, plot=not args.no_plots, pressure_shift=args.pressure_shift)
+    analysis = Analysis(
+        out_dir,
+        args.condense_solid,
+        plot=not args.no_plots,
+        pressure_shift=args.pressure_shift,
+        corner_patches=args.corner_patches,
+    )
     # The time of the state after the step, for the plot titles
     analysis.time = args.t0 + args.dt
     solve(
@@ -1302,6 +1370,14 @@ def main():
     parser.add_argument("--dt", type=float, default=0.0025)
     parser.add_argument("--outlet-pressure", type=float, default=0.0)
     parser.add_argument("--pressure-shift", type=float, default=0.0)
+    parser.add_argument(
+        "--corner-patches",
+        type=float,
+        nargs="+",
+        default=(),
+        metavar="R",
+        help="radii in metres of the patches of interior nodes around the tip corners on which C is kept",
+    )
     parser.add_argument("--no-condense-solid", dest="condense_solid", action="store_false")
     parser.add_argument("--no-plots", action="store_true")
     parser.add_argument("--out-dir", required=True)
