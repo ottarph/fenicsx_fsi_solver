@@ -108,6 +108,8 @@ DIFFERENT = PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
 #: scale for all, so that an entry two matrices share is kept or removed in both, and their difference is
 #: free of it.
 DROP_RTOL = 1e-14
+#: The number of eigenvectors of the loop gain K kept for each approximation, those of largest |lambda|
+NUM_MODES = 4
 
 
 def _nodal(nest_view: NestView, mat: PETSc.Mat) -> PETSc.Mat:
@@ -407,8 +409,27 @@ class Analysis:
         result["missing_by_term"], pieces, relabelled = self._missing_by_term(
             nest_view, matrices["J_c"], C, T, missing, split_rows, removed, scale
         )
+        # Where each row of the (v, p) matrices is, for the modes of the loop gain: the node and component of
+        # each row of v, as the rows of v come node by node on each rank, and the dof of each row of p
+        locations = None
+        if "coordinates" in nest_view.data and J.getComm().getSize() == 1:
+            coordinates = nest_view.data["coordinates"]
+            gdim = coordinates["V"].shape[1]
+            locations = {"coordinates_V": coordinates["V"], "coordinates_P": coordinates["P"]}
+            for g in ("v_s", "v_i", "v_f"):
+                offset = v_J[np.searchsorted(vp_rows["v"], split_rows[g])] - v_J[0]
+                locations[f"{g}_node"], locations[f"{g}_component"] = offset // gdim, offset % gdim
+            locations["p_dof"] = np.arange(len(split_rows["p"]))
         result["loop_gain"] = self._loop_gain(
-            condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, list(C), result["contraction"]
+            condensed_vp,
+            exact_vp,
+            missing,
+            pieces,
+            relabelled,
+            split_rows,
+            list(C),
+            result["contraction"],
+            locations,
         )
         for obj in (*pieces.values(), *(m for pair in (relabelled or {}).values() for m in pair)):
             obj.destroy()
@@ -528,7 +549,9 @@ class Analysis:
             X_part.destroy()
         return result, pieces, relabelled
 
-    def _loop_gain(self, condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, terms, contraction):
+    def _loop_gain(
+        self, condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, terms, contraction, locations=None
+    ):
         """The loop gain of Newton's method with each approximation B, in the interface velocity v_i.
 
         S_B and S_exact = S_B + L are the Schur complements into (v, p), and L, what B leaves out, has
@@ -550,6 +573,11 @@ class Analysis:
         J_c G X[u_f], which S_exact maps to the relabelling G X[u_f] in v_f alone, with no interface move. G is
         tried with the gradient of v averaged at each node over its cells ("averaged") and taken from one of
         them ("one_cell").
+
+        With ``locations`` (one rank only), the ``NUM_MODES`` eigenvectors x of K of largest |lambda| of each
+        approximation are kept: "modes" in its entry gives each one's eigenvalue, its residual L x by part and
+        term and by row group, and its response S_B^-1 L x by row group, and ``loop_gain_modes.npz`` in the
+        output directory holds the fields themselves with the coordinates of the nodes (``_save_modes``).
         Returns a dict for ``analysis.json``. Collective, but gathers dense columns of v_i on every rank: run
         on one rank."""
         from xfsi_solver.tools.condensation import _lu
@@ -613,6 +641,11 @@ class Analysis:
             "interface_ale": {"u_f": [("u_f", t) for t in terms]},
         }
         result = {"n_v_i": int(mpi.allreduce(len(split_rows["v_i"]))), "schemes": {}}
+        modes = {}
+        relabelling_columns = None
+        if locations is not None and relabelled is not None:
+            relabelling_columns, dense = columns(relabelled["averaged"][0])
+            dense.destroy()
         for name, scheme_parts in schemes.items():
             ksp = _lu(condensed_vp[name])
             W, P = solve(ksp, missing[name])
@@ -653,6 +686,44 @@ class Analysis:
                 }
                 L_part.destroy()
             ksp.destroy()
+            if locations is not None:
+                X = vectors[:, order[:NUM_MODES]]
+                fields = {"eigenvalues": eigenvalues[order[:NUM_MODES]], "x": X}
+                for group in split_rows:
+                    fields[f"residual_{group}"] = P[group] @ X
+                    fields[f"response_{group}"] = W[group] @ X
+                if relabelling_columns is not None:
+                    fields["relabelling_v_f"] = relabelling_columns["v_f"] @ X
+                entry["modes"] = []
+                by_term = {}
+                for part, keys in scheme_parts.items():
+                    for key in keys:
+                        piece_columns, dense = columns(pieces[key])
+                        dense.destroy()
+                        by_term[f"{part}: {key[1]}"] = {
+                            group: np.linalg.norm(piece_columns[group] @ X, axis=0) for group in split_rows
+                        }
+                for k in range(X.shape[1]):
+                    entry["modes"].append(
+                        {
+                            "eigenvalue": [float(fields["eigenvalues"][k].real), float(fields["eigenvalues"][k].imag)],
+                            "residual_by_group": {
+                                g: float(np.linalg.norm(fields[f"residual_{g}"][:, k])) for g in split_rows
+                            },
+                            "response_by_group": {
+                                g: float(np.linalg.norm(fields[f"response_{g}"][:, k])) for g in split_rows
+                            },
+                            "residual_by_term": {
+                                term: {g: float(norms[g][k]) for g in split_rows} for term, norms in by_term.items()
+                            },
+                        }
+                    )
+                    if relabelling_columns is not None:
+                        relabelling = fields["relabelling_v_f"][:, k]
+                        entry["modes"][-1]["response_v_f_against_relabelling"] = float(
+                            np.linalg.norm(fields["response_v_f"][:, k] - relabelling) / np.linalg.norm(relabelling)
+                        )
+                modes[name] = fields
             result["schemes"][name] = entry
 
         result["demand_by_term"] = {
@@ -704,7 +775,20 @@ class Analysis:
 
         for obj in (ksp_exact, v_i_is, rows_is):
             obj.destroy()
+        if modes and mpi.rank == 0:
+            self._save_modes(modes, locations)
         return result
+
+    def _save_modes(self, modes, locations):
+        """Writes ``loop_gain_modes.npz``: for each approximation and field of ``_loop_gain``'s modes, the array
+        "<approximation>/<field>" (rows by the rows of its group, one column per mode), and the node of each
+        row of v (with its component) and dof of each row of p, by group, with the coordinates of the nodes
+        of V and of the dofs of P."""
+        arrays = dict(locations)
+        for name, fields in modes.items():
+            for field, array in fields.items():
+                arrays[f"{name}/{field}"] = array
+        np.savez_compressed(self.out_dir / "loop_gain_modes.npz", **arrays)
 
     def _plot(self, mat, groups, label, title=None):
         if not self.plot:

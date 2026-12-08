@@ -324,7 +324,8 @@ def solve(
 
     With the same element for u and v, it also holds "relabelling", a function ``relabelling(average=True)``
     that returns, at the current state, the matrix G in the layout of the Jacobian that relabels the
-    velocity when the mesh nodes move (``_relabelling``).
+    velocity when the mesh nodes move (``_relabelling``). It also holds "coordinates", a dict from "V" and
+    "P" to the coordinates of the owned nodes of V and dofs of P in the reference configuration.
 
     With ``condense_solid=True``, it also holds "interface_ale", the
     ``xfsi_solver.tools.interface_ale.InterfaceALE`` of ``interface_ale``, whose ``add(J)`` adds its
@@ -940,6 +941,12 @@ def solve(
 
         if elements["U"] == elements["V"]:
             nest_data["relabelling"] = _relabelling(mesh, V, v, F_u, J_mat, first_row, off_own)
+        # The coordinates of the owned nodes of V and dofs of P, in the reference configuration
+        gdim = mesh.geometry.dim
+        nest_data["coordinates"] = {
+            space_name: space.tabulate_dof_coordinates()[: space.dofmap.index_map.size_local, :gdim]
+            for space_name, space in (("V", V), ("P", P))
+        }
 
     # The rows of (v, p) and the columns of the displacement, whose entries J_0 zeroes.
     fluid_rows = np.concatenate([groups[name] for name in FLUID_ROWS])
