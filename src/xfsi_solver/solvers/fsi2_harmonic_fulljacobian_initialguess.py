@@ -77,6 +77,42 @@ NEST_GROUPS = ("v", "p", "u_s", "u_int", "u_f")
 FLUID_ALE_TERMS = ("fluid inertia", "mesh transport", "fluid convection", "fluid viscous", "pressure", "mass")
 
 
+def _relabelling(mesh, V, v, F_u, J_mat, first_row, off_own):
+    """A function that returns, at the current state, the matrix G in the layout of the Jacobian that
+    relabels the velocity when the mesh nodes move: if node k moves by du_k while the flow in space stays
+    the same, the velocity at node k changes by grad_x v(x_k) du_k, with grad_x v = grad(v) F(u)^-1 the
+    gradient in the current configuration. G holds these blocks, in the rows of v and the columns of u at
+    each owned node, which the same element numbers alike in both. grad_x v is discontinuous across cells,
+    and is interpolated at each node from one of its cells."""
+    gdim = mesh.geometry.dim
+    grad_x_v = ufl.grad(v) * ufl.inv(F_u)
+    points = V.element.interpolation_points
+    expressions = [dolfinx.fem.Expression(grad_x_v[:, b], points) for b in range(gdim)]
+    columns = [dolfinx.fem.Function(V) for _ in range(gdim)]
+    num_nodes = V.dofmap.index_map.size_local
+    num_rows = J_mat.getLocalSize()[0]
+
+    def relabelling() -> PETSc.Mat:
+        for column, expression in zip(columns, expressions, strict=True):
+            column.interpolate(expression)
+        # Row (k, a) of v holds d v_a / d x_b at node k in the column (k, b) of u, for each b
+        rows_v = off_own[1] + gdim * np.arange(num_nodes)[:, None] + np.arange(gdim)
+        counts = np.zeros(num_rows, dtype=PETSc.IntType)
+        counts[rows_v.ravel()] = gdim
+        indptr = np.concatenate([[0], np.cumsum(counts)]).astype(PETSc.IntType)
+        node_of_row = np.repeat(np.arange(num_nodes), gdim)
+        indices = (first_row + off_own[0] + gdim * node_of_row[:, None] + np.arange(gdim)).ravel()
+        # The rows of v are contiguous, in the order of rows_v
+        values = np.stack([column.x.array[: gdim * num_nodes] for column in columns], axis=1).ravel()
+        G = PETSc.Mat().createAIJ(
+            J_mat.getSizes(), csr=(indptr, indices.astype(PETSc.IntType), values), comm=J_mat.getComm()
+        )
+        G.assemble()
+        return G
+
+    return relabelling
+
+
 def solve(
     mesh_path,
     T,
@@ -258,6 +294,10 @@ def solve(
     - "pressure_traction_v": the derivative with respect to v of the interface pressure traction terms
       of ``interface_pressure_traction_jacobian``, the same derivative moved to the columns of v by the
       kinematic relation, which the Jacobian holds with that option.
+
+    With the same element for u and v, it also holds "relabelling", a function that returns, at the
+    current state, the matrix G in the layout of the Jacobian that relabels the velocity when the mesh
+    nodes move (``_relabelling``).
 
     With ``condense_solid=True``, it also holds "interface_ale", the
     ``xfsi_solver.tools.interface_ale.InterfaceALE`` of ``interface_ale``, whose ``add(J)`` adds its
@@ -870,6 +910,9 @@ def solve(
             {"pressure traction": layout({(1, 1): ufl.derivative(traction_terms, v, ufl.TrialFunction(V))})},
             bcs_post,
         )
+
+        if elements["U"] == elements["V"]:
+            nest_data["relabelling"] = _relabelling(mesh, V, v, F_u, J_mat, first_row, off_own)
 
     # The rows of (v, p) and the columns of the displacement, whose entries J_0 zeroes.
     fluid_rows = np.concatenate([groups[name] for name in FLUID_ROWS])

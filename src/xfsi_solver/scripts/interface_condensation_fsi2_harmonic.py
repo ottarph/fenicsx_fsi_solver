@@ -42,7 +42,10 @@ blocks of each term of C. The approximations have no (v, p) x u_f block, so thei
 out are also given ("_split" in ``analysis.json`` and the plots) with v split by node into v_s (solid cells
 off the interface), v_i (interface) and v_f (the others). What each leaves out is also split by term of C
 and by the columns it comes through, u_i or u_f ("missing_by_term"), exactly, since the Schur complement is
-linear in C (``Analysis._missing_by_term``).
+linear in C (``Analysis._missing_by_term``). "loop_gain" gives, for each approximation, the matrix K in the
+interface velocity v_i whose spectral radius is its contraction factor, split by those columns, the interface
+move per unit residual that the exact Jacobian makes for each part and term, and a test of the relabelling
+of the velocity by the interior mesh motion (``Analysis._loop_gain``).
 
 With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
 the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
@@ -401,9 +404,14 @@ class Analysis:
                 self._plot_vp(difference, split_rows, f"split_missing_{name}", f"Exact minus {TITLES[name]}")
                 missing[name] = difference
         result["exact_vp_blocks"] = _block_table(exact_vp, vp_rows)
-        result["missing_by_term"] = self._missing_by_term(
+        result["missing_by_term"], pieces, relabelled = self._missing_by_term(
             nest_view, matrices["J_c"], C, T, missing, split_rows, removed, scale
         )
+        result["loop_gain"] = self._loop_gain(
+            condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, list(C), result["contraction"]
+        )
+        for obj in (*pieces.values(), *(relabelled or ())):
+            obj.destroy()
 
         # Plots: the matrices in the layout of the Jacobian, before and after the kinematic condensation, and
         # the exact condensation over v and p.
@@ -440,7 +448,9 @@ class Analysis:
         is dense, through the extension of the interface motion into the fluid. "check" is the sum of
         the parts of each approximation against ``missing``, the differences of the Schur complements
         themselves. Returns the block tables (``_block_table``) by part ("u_i", "u_f", and "both", the
-        sum), term ("pressure traction T" and "pressure - T" too) and block."""
+        sum), term ("pressure traction T" and "pressure - T" too) and block; the pieces by (part, term),
+        over (v, p); and, when the solver gives the relabelling G, G X[u_f] and J_c G X[u_f] over (v, p)
+        (``_loop_gain``), or None. The caller destroys the pieces and these."""
         comm = J_c.getComm()
         index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
         E, X = displacement_extension(nest_view, J_c)
@@ -493,10 +503,192 @@ class Analysis:
             total = _sum(matrices)
             result["check"][name] = _relative(total, missing[name])
             total.destroy()
-        for obj in (E, X, rows_all, cols_all, vp_is, pressure_without_T, *pieces.values()):
+        # The relabelling of the velocity by the interior mesh motion of a step of v, G X[u_f], and J_c times
+        # it, over (v, p)
+        relabelled = None
+        if "relabelling" in nest_view.data:
+            G = nest_view.data["relabelling"]()
+            u_f_is, X_f = parts["u_f"]
+            G_f = G.createSubMatrix(rows_all, u_f_is)
+            GX = G_f.matMult(X_f)
+            JGX = J_c.matMult(GX)
+            relabelled = tuple(
+                _filtered(mat.createSubMatrix(vp_is, vp_is), removed, f"relabelling_{name}", scale)
+                for name, mat in (("GX", GX), ("J_c_GX", JGX))
+            )
+            for obj in (G, G_f, GX, JGX):
+                obj.destroy()
+        for obj in (E, X, rows_all, cols_all, vp_is, pressure_without_T):
             obj.destroy()
         for _, X_part in parts.values():
             X_part.destroy()
+        return result, pieces, relabelled
+
+    def _loop_gain(self, condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, terms, contraction):
+        """The loop gain of Newton's method with each approximation B, in the interface velocity v_i.
+
+        S_B and S_exact = S_B + L are the Schur complements into (v, p), and L, what B leaves out, has
+        entries only in the columns of v_i. Near the solution the error of Newton with B contracts by
+        S_B^-1 L, whose nonzero eigenvalues are those of K = (S_B^-1 L)[v_i, v_i]: a step of v_i leaves the
+        residual L s_(v_i), and the next step answers it with the interface move (S_B^-1 L s)[v_i]. The
+        spectral radius of K is then the contraction factor of ``contraction``. L is split into its parts
+        through the u_i and u_f columns of C (``_missing_by_term``), each with its own K, and the dominant
+        eigenvector x of K is split into the residual and the interface move of each part.
+
+        "demand" is the same with S_exact in place of S_B, for each part and for each (part, term) piece:
+        |(S_exact^-1 P)[v_i]|_2 / |P|_2, the interface move per unit residual P[:, v_i] that the exact
+        Jacobian makes.
+
+        "relabelling" tests why the u_f part asks for little interface move. If the interior mesh nodes move
+        by du_f while the flow in space stays the same, the velocity at each node changes by
+        G du_f = grad_x v du_f, and the residual does not change but for the discretisation, so
+        C[:, u_f] du_f + J_c[:, v] G du_f = 0. With du_f = -X[u_f] s, the u_f part of L is then
+        J_c G X[u_f], which S_exact maps to the relabelling G X[u_f] in v_f alone, with no interface move.
+        Returns a dict for ``analysis.json``. Collective, but gathers dense columns of v_i on every rank: run
+        on one rank."""
+        from xfsi_solver.tools.condensation import _lu
+
+        comm = exact_vp.getComm()
+        mpi = comm.tompi4py()
+        start = exact_vp.getOwnershipRange()[0]
+        local = {group: rows - start for group, rows in split_rows.items()}
+        v_i_is = PETSc.IS().createGeneral(split_rows["v_i"].astype(PETSc.IntType), comm=comm)
+        rows_is = PETSc.IS().createStride(exact_vp.getLocalSize()[0], start, 1, comm=comm)
+
+        def gather(dense):
+            array = dense.getDenseArray()
+            return {group: np.vstack(mpi.allgather(array[rows])) for group, rows in local.items()}
+
+        def columns(mat):
+            """mat[:, v_i] by group of rows, and a dense copy of it to solve with."""
+            dense = mat.createSubMatrix(rows_is, v_i_is).convert("dense")
+            return gather(dense), dense
+
+        def solve(ksp, mat):
+            """(S^-1 mat[:, v_i]) and mat[:, v_i], by group of rows, with ksp solving with S."""
+            rhs_groups, rhs = columns(mat)
+            solution = rhs.duplicate()
+            ksp.matSolve(rhs, solution)
+            out = gather(solution)
+            for obj in (rhs, solution):
+                obj.destroy()
+            return out, rhs_groups
+
+        def stacked(groups):
+            return np.vstack([groups[group] for group in split_rows])
+
+        def norm2(array):
+            return float(np.linalg.norm(array, 2)) if array.size else 0.0
+
+        def spectral_radius(array):
+            return float(np.abs(np.linalg.eigvals(array)).max()) if array.size else 0.0
+
+        ksp_exact = _lu(exact_vp)
+        demand_cache = {}
+
+        def demand(key, mat):
+            """The interface move per unit residual that the exact Jacobian makes, and the norm of the
+            residual, of mat[:, v_i]."""
+            if key not in demand_cache:
+                W, P = solve(ksp_exact, mat)
+                P_all = stacked(P)
+                demand_cache[key] = {
+                    "norm2_L": norm2(P_all),
+                    "norm2_move": norm2(W["v_i"]),
+                    "demand": norm2(W["v_i"]) / norm2(P_all) if norm2(P_all) > 0 else 0.0,
+                    "move_by_group": {group: norm2(W[group]) for group in split_rows},
+                }
+            return demand_cache[key]
+
+        kept_pressure = [term for term in terms if term != "pressure"] + ["pressure - T"]
+        schemes = {
+            "J_0": {"u_i": [("u_i", t) for t in terms], "u_f": [("u_f", t) for t in terms]},
+            "traction": {"u_i": [("u_i", t) for t in kept_pressure], "u_f": [("u_f", t) for t in kept_pressure]},
+            "interface_ale": {"u_f": [("u_f", t) for t in terms]},
+        }
+        result = {"n_v_i": int(mpi.allreduce(len(split_rows["v_i"]))), "schemes": {}}
+        for name, scheme_parts in schemes.items():
+            ksp = _lu(condensed_vp[name])
+            W, P = solve(ksp, missing[name])
+            K = W["v_i"]
+            eigenvalues, vectors = np.linalg.eig(K)
+            order = np.argsort(-np.abs(eigenvalues))
+            x = vectors[:, order[0]]
+            L_x = stacked(P) @ x
+            entry = {
+                "rho_K": float(np.abs(eigenvalues[order[0]])),
+                "contraction": contraction[name],
+                "eigenvalues": [[float(e.real), float(e.imag)] for e in eigenvalues[order[:8]]],
+                "norm2_K": norm2(K),
+                "norm2_L": norm2(stacked(P)),
+                "demand": demand(("scheme", name), missing[name]),
+                "dominant_mode": {
+                    "residual": float(np.linalg.norm(L_x)),
+                    "residual_by_group": {group: float(np.linalg.norm(P[group] @ x)) for group in split_rows},
+                    "move": float(np.linalg.norm(K @ x)),
+                },
+                "parts": {},
+            }
+            for part, keys in scheme_parts.items():
+                L_part = _sum(pieces[key] for key in keys)
+                W_p, P_p = solve(ksp, L_part)
+                K_p = W_p["v_i"]
+                residual = stacked(P_p) @ x
+                entry["parts"][part] = {
+                    "rho_K": spectral_radius(K_p),
+                    "norm2_K": norm2(K_p),
+                    "norm2_L": norm2(stacked(P_p)),
+                    "dominant_mode": {
+                        "residual": float(np.linalg.norm(residual)),
+                        "residual_by_group": {group: float(np.linalg.norm(P_p[group] @ x)) for group in split_rows},
+                        "move": float(np.linalg.norm(K_p @ x)),
+                    },
+                    "demand": demand((name, part), L_part),
+                }
+                L_part.destroy()
+            ksp.destroy()
+            result["schemes"][name] = entry
+
+        result["demand_by_term"] = {
+            part: {
+                term: demand(("piece", part, term), pieces[(part, term)])
+                for term in [*terms, "pressure traction T", "pressure - T"]
+            }
+            for part in ("u_i", "u_f")
+        }
+
+        if relabelled is not None:
+            GX, JGX = relabelled
+            L_f = _sum(pieces[("u_f", t)] for t in terms)
+            L_f_cols, JGX_cols, GX_cols = {}, {}, {}
+            for out, mat in ((L_f_cols, L_f), (JGX_cols, JGX), (GX_cols, GX)):
+                groups, dense = columns(mat)
+                out.update(groups)
+                dense.destroy()
+            W_f, _ = solve(ksp_exact, L_f)
+            L_f_all, JGX_all = stacked(L_f_cols), stacked(JGX_cols)
+            result["relabelling"] = {
+                # the u_f part of L against J_c G X[u_f], by row group and in all
+                "residual": {
+                    "all": norm2(L_f_all - JGX_all) / norm2(L_f_all),
+                    **{
+                        group: norm2(L_f_cols[group] - JGX_cols[group]) / max(norm2(L_f_cols[group]), 1e-300)
+                        for group in split_rows
+                    },
+                    "norm2_L_f": norm2(L_f_all),
+                    "norm2_J_c_GX": norm2(JGX_all),
+                },
+                # the exact Jacobian's answer to it, S_exact^-1 L_f, against G X[u_f]
+                "solution": {
+                    "norm2_relabelling": norm2(GX_cols["v_f"]),
+                    "v_f": norm2(W_f["v_f"] - GX_cols["v_f"]) / norm2(GX_cols["v_f"]),
+                    "move_by_group": {group: norm2(W_f[group]) for group in split_rows},
+                },
+            }
+            L_f.destroy()
+
+        for obj in (ksp_exact, v_i_is, rows_is):
+            obj.destroy()
         return result
 
     def _plot(self, mat, groups, label, title=None):
