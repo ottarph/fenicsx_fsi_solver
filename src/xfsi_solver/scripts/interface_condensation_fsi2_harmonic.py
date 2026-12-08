@@ -40,7 +40,9 @@ fluid. For each approximation the script reports what it leaves out of the exact
 blocks of each term of C. The approximations have no (v, p) x u_f block, so their Schur complement into
 (v, p) is their (v, p) block after the condensation of u_s and u_i; these, the exact one and what each leaves
 out are also given ("_split" in ``analysis.json`` and the plots) with v split by node into v_s (solid cells
-off the interface), v_i (interface) and v_f (the others).
+off the interface), v_i (interface) and v_f (the others). What each leaves out is also split by term of C
+and by the columns it comes through, u_i or u_f ("missing_by_term"), exactly, since the Schur complement is
+linear in C (``Analysis._missing_by_term``).
 
 With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
 the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
@@ -374,7 +376,7 @@ class Analysis:
         result["exact_vp"] = {"norm": exact_vp.norm(), "nonzeros": int(count_nonzeros([[exact_vp]]))}
         result["condensed_vp"] = {}
         result["missing_from_exact"] = {}
-        condensed_vp = {}
+        condensed_vp, missing = {}, {}
         for name in ("J_c", *APPROXIMATIONS):
             sub, _ = vp_aij(condensed[name], rest)
             sub = _filtered(sub, removed, f"condensed_{name}", scale)
@@ -390,12 +392,16 @@ class Analysis:
                 table = _block_table(difference, vp_rows)
                 table["total"] = {"norm": difference.norm(), "relative": difference.norm() / exact_vp.norm()}
                 table["split"] = _block_table(difference, split_rows)
+                table["norm2"] = norm2(difference)
                 result["missing_from_exact"][name] = table
                 if name == "interface_ale":
                     self._plot_vp(difference, vp_rows, "missing_interface_ale", "Exact minus interface ALE")
                 self._plot_vp(difference, split_rows, f"split_missing_{name}", f"Exact minus {TITLES[name]}")
-                difference.destroy()
+                missing[name] = difference
         result["exact_vp_blocks"] = _block_table(exact_vp, vp_rows)
+        result["missing_by_term"] = self._missing_by_term(
+            nest_view, matrices["J_c"], C, T, missing, split_rows, removed, scale
+        )
 
         # Plots: the matrices in the layout of the Jacobian, before and after the kinematic condensation, and
         # the exact condensation over v and p.
@@ -411,12 +417,85 @@ class Analysis:
             *kinematic.values(),
             *condensed.values(),
             *condensed_vp.values(),
+            *missing.values(),
             S_exact,
             exact_vp,
             *made,
         ):
             obj.destroy()
         self.result = result
+
+    def _missing_by_term(self, nest_view, J_c, C, T, missing, split_rows, removed, scale) -> dict:
+        """What each approximation leaves out of the exact Schur complement into (v, p), by term of C and by
+        the columns it comes through, u_i or u_f, with v split by node (``split_rows``).
+
+        The displacement rows are the same in J_c and every approximation, and the (v, p) x displacement
+        block of J_c is C = sum of its terms (``fluid_ale_check``), so the Schur complement is linear in
+        C: S_exact - S = -L X, with X = A^-1 B the displacements as functions of v
+        (``displacement_extension``) and L what the approximation leaves out of C: all of C for J_0,
+        C - T for J_0 + T, and the u_f columns of C for interface ALE. Each term's part through the u_i
+        columns, -C_k[:, u_i] X[u_i], is local, theta dt C_k,i E; that through u_f, -C_k[:, u_f] X[u_f],
+        is dense, through the extension of the interface motion into the fluid. "check" is the sum of
+        the parts of each approximation against ``missing``, the differences of the Schur complements
+        themselves. Returns the block tables (``_block_table``) by part ("u_i", "u_f", and "both", the
+        sum), term ("pressure traction T" and "pressure - T" too) and block."""
+        comm = J_c.getComm()
+        index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+        E, X = displacement_extension(nest_view, J_c)
+        E_indices, E_start = E.getIndices(), X.getOwnershipRange()[0]
+        rows_all = PETSc.IS().createStride(J_c.getLocalSize()[0], J_c.getOwnershipRange()[0], 1, comm=comm)
+        cols_all = PETSc.IS().createStride(X.getLocalSize()[1], X.getOwnershipRangeColumn()[0], 1, comm=comm)
+        # The (v, p) rows in the layout of the (v, p) matrices: v then p on each rank, as in the nest
+        vp_is = PETSc.IS().createGeneral(
+            np.concatenate([index_sets["v"].getIndices(), index_sets["p"].getIndices()]).astype(PETSc.IntType),
+            comm=comm,
+        )
+        parts = {}
+        for part, group in (("u_i", "u_int"), ("u_f", "u_f")):
+            columns = index_sets[group].getIndices()
+            positions = E_start + np.searchsorted(E_indices, columns)
+            position_is = PETSc.IS().createGeneral(positions.astype(PETSc.IntType), comm=comm)
+            parts[part] = (index_sets[group], X.createSubMatrix(position_is, cols_all))
+            position_is.destroy()
+
+        terms = dict(C)
+        terms["pressure traction T"] = T
+        pressure_without_T = C["pressure"].duplicate(copy=True)
+        pressure_without_T.axpy(-1.0, T, structure=DIFFERENT)
+        terms["pressure - T"] = pressure_without_T
+        pieces = {}  # (part, term): -C_k[:, part] X[part] over (v, p), filtered
+        for term, mat in terms.items():
+            for part, (column_is, X_part) in parts.items():
+                product = mat.createSubMatrix(rows_all, column_is).matMult(X_part)
+                product.scale(-1.0)
+                piece = product.createSubMatrix(vp_is, vp_is)
+                product.destroy()
+                pieces[(part, term)] = _filtered(piece, removed, f"missing_{part}_{term}", scale)
+
+        result = {"u_i": {}, "u_f": {}, "both": {}}
+        for term in terms:
+            for part in ("u_i", "u_f"):
+                result[part][term] = _block_table(pieces[(part, term)], split_rows)
+            both = _sum([pieces[("u_i", term)], pieces[("u_f", term)]])
+            result["both"][term] = _block_table(both, split_rows)
+            both.destroy()
+        # Each approximation's missing part as the sum of its pieces, against the difference itself
+        sums = {
+            "J_0": [pieces[(part, term)] for part in parts for term in C],
+            "traction": [pieces[(part, term)] for part in parts for term in C if term != "pressure"]
+            + [pieces[(part, "pressure - T")] for part in parts],
+            "interface_ale": [pieces[("u_f", term)] for term in C],
+        }
+        result["check"] = {}
+        for name, matrices in sums.items():
+            total = _sum(matrices)
+            result["check"][name] = _relative(total, missing[name])
+            total.destroy()
+        for obj in (E, X, rows_all, cols_all, vp_is, pressure_without_T, *pieces.values()):
+            obj.destroy()
+        for _, X_part in parts.values():
+            X_part.destroy()
+        return result
 
     def _plot(self, mat, groups, label, title=None):
         if not self.plot:
@@ -469,6 +548,72 @@ def contraction(J: PETSc.Mat, J_approx: PETSc.Mat, iterations: int = 60, seed: i
     for obj in (ksp, y, z, x, random):
         obj.destroy()
     return float(np.sqrt(norms[-1] * norms[-2]))
+
+
+def displacement_extension(nest_view: NestView, J: PETSc.Mat, drop_tol: float = 1e-14) -> tuple[PETSc.IS, PETSc.Mat]:
+    """X = A^-1 B, with A = J[E, E] and B = J[E, v], E the displacement dofs (u_s, u_int, u_f): the
+    displacement increments as functions of the increment of v through the displacement rows, the solid
+    kinematic relation and the mesh equation, with the opposite sign. It is what ``condense_schur``
+    forms for the exact Schur complement into (v, p), computed the same way (MUMPS LU of A on the columns
+    of B with entries, the entries below ``drop_tol`` times the largest dropped), and S = D - C X for
+    any J with these displacement rows and (v, p) x E block C. Returns E and X, |E| x n, its rows in the
+    layout of J[E, E] and its columns those of J. Collective."""
+    from xfsi_solver.tools.condensation import _lu, _nonzero_columns
+
+    comm = J.getComm()
+    index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+    E = PETSc.IS().createGeneral(
+        np.sort(np.concatenate([index_sets[g].getIndices() for g in ("u_s", "u_int", "u_f")])).astype(PETSc.IntType),
+        comm=comm,
+    )
+    A = J.createSubMatrix(E, E)
+    B = J.createSubMatrix(E, index_sets["v"])
+    # The column of J at each column of B, which numbers the columns of v contiguously by rank
+    v_columns = np.concatenate(comm.tompi4py().allgather(index_sets["v"].getIndices()))
+    ksp = _lu(A)
+    rows = PETSc.IS().createStride(B.getLocalSize()[0], B.getOwnershipRange()[0], 1, comm=comm)
+    cols = _nonzero_columns(B)
+    B_dense = B.createSubMatrix(rows, cols).convert("dense")
+    X_dense = B_dense.duplicate()
+    ksp.matSolve(B_dense, X_dense)
+    values = X_dense.getDenseArray(readonly=False)
+    largest = comm.tompi4py().allreduce(np.abs(values).max(initial=0.0), op=MPI.MAX)
+    values[np.abs(values) < drop_tol * largest] = 0.0
+    X_dense.assemble()
+    X_sparse = X_dense.convert("aij", out=PETSc.Mat())
+    num_cols = cols.getLocalSize()
+    Q = PETSc.Mat().createAIJ(
+        ((num_cols, None), (J.getLocalSize()[1], None)),
+        csr=(np.arange(num_cols + 1, dtype=PETSc.IntType), v_columns[cols.getIndices()], np.ones(num_cols)),
+        comm=comm,
+    )
+    X = X_sparse.matMult(Q)
+    for obj in (A, B, ksp, rows, cols, B_dense, X_dense, X_sparse, Q):
+        obj.destroy()
+    return E, X
+
+
+def norm2(mat: PETSc.Mat, iterations: int = 200, rtol: float = 1e-8, seed: int = 0) -> float:
+    """The spectral norm of ``mat``, its largest singular value, by power iteration on mat^T mat from a
+    random vector, until it changes by less than ``rtol``. Collective."""
+    x, y = mat.createVecs()
+    random = PETSc.Random().create(mat.getComm())
+    random.setSeed(seed)
+    x.setRandom(random)
+    x.normalize()
+    sigma = 0.0
+    for _ in range(iterations):
+        mat.mult(x, y)
+        mat.multTranspose(y, x)
+        previous, sigma = sigma, np.sqrt(x.norm())
+        if sigma == 0.0:
+            break
+        x.normalize()
+        if abs(sigma - previous) <= rtol * sigma:
+            break
+    for obj in (x, y, random):
+        obj.destroy()
+    return float(sigma)
 
 
 def _relative(a: PETSc.Mat, b: PETSc.Mat) -> float:
