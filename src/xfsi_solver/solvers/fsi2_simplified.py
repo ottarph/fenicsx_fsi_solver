@@ -101,7 +101,9 @@ def solve(
     default, the mesh motion does not couple the x and y components, which have the same matrix, so only
     the x component is factorized, by MUMPS once for the whole run, and both components are solved with
     that factorization at once, by one MatMatSolve. ``mesh_motion_options``, the PETSc options of its
-    KSP, replace that default.
+    KSP, replace that default. ``mesh_motion_type`` may also be a ``functools.partial`` of
+    ``stiffened_harmonic_mesh_motion``, a nonlinear mesh motion, which is solved in every update from the
+    current u_f, to convergence or by one Newton step as ``mesh_motion_options`` set, and can log its solves.
 
     With ``predict_displacements=True``, the default, the displacements are also set before each Newton
     solve, by an initial-guess hook of the SNES, as after a linear solve but from the velocity of the
@@ -294,7 +296,12 @@ def solve(
         newton_options,
     )
     qois = channel.ChannelQoIs(domain, fields, forms, channel.FSI2_POINT, max_quadrature_degree)
-    return run_time_loop(domain, fields, forms, displacements, newton, qois, run, before_step=velocity_bcs.update)
+
+    def before_step(t):
+        velocity_bcs.update(t)
+        displacements.start_step(t)
+
+    return run_time_loop(domain, fields, forms, displacements, newton, qois, run, before_step=before_step)
 
 
 def main():

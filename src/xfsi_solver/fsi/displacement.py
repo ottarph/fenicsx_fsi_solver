@@ -15,7 +15,7 @@ import numpy as np
 
 from xfsi_solver.fsi.domain import FSIDomain
 from xfsi_solver.fsi.fields import FSIFields
-from xfsi_solver.mesh_motion import default_mesh_motion_solver_options
+from xfsi_solver.mesh_motion import NonlinearMeshMotion, default_mesh_motion_solver_options
 
 
 def _unrolled(dofs: np.ndarray, block_size: int) -> np.ndarray:
@@ -49,9 +49,11 @@ class DisplacementUpdate:
 
     The mesh motion is ``mesh_motion_type(u_f, bcs, solver_options=mesh_motion_options,
     max_quadrature_degree=mesh_motion_max_quadrature_degree)``, one of the functions of
-    ``xfsi_solver.mesh_motion``. It is linear, with a matrix that is the same for the whole run, so it is
-    assembled once, and by default factorized once, in the first solve; ``mesh_motion_options`` set its KSP,
-    which may also be an iterative one.
+    ``xfsi_solver.mesh_motion``, or a ``functools.partial`` of one with further arguments bound. A linear one
+    has a matrix that is the same for the whole run, so it is assembled once, and by default factorized once,
+    in the first solve; ``mesh_motion_options`` set its KSP, which may also be an iterative one. A nonlinear
+    one, such as the stiffened harmonic mesh motion, is solved from the current u_f in every update, by the
+    SNES that ``mesh_motion_options`` set: to convergence, or by one Newton step.
 
     U and V must have the same element: the dofs of a cell are then in the same order in U_s, U_f and V, and
     the dofmaps of the cells give the dof of v at each dof of u_s and u_f.
@@ -103,7 +105,11 @@ class DisplacementUpdate:
         )
         self.mesh_motion_options = mesh_motion_options
         self.mesh_motion_max_quadrature_degree = mesh_motion_max_quadrature_degree
-        self._mesh_motion_name = mesh_motion_type.__name__.removesuffix("_mesh_motion")
+        # A functools.partial, which binds further arguments of a mesh motion, has the name of its function
+        self._mesh_motion_name = getattr(mesh_motion_type, "func", mesh_motion_type).__name__.removesuffix(
+            "_mesh_motion"
+        )
+        self.nonlinear = isinstance(self.mesh_motion, NonlinearMeshMotion)
 
         # The interface dofs of u_f, and the dofs of v at the same nodes. Every dof of u_f on a rank lies in
         # one of its fluid cells, whose dofs of v the rank holds too, and v is up to date on its ghosts, so
@@ -136,12 +142,21 @@ class DisplacementUpdate:
         )
         self.mesh_motion.solve()
 
+    def start_step(self, t: float) -> None:
+        """Label the log rows of the mesh motion solves of the step to time ``t``, if the mesh motion keeps a
+        log."""
+        if self.nonlinear:
+            self.mesh_motion.start_step(t)
+
     def extend(self, boundary_values: np.ndarray) -> np.ndarray:
         """The mesh motion of the boundary values ``boundary_values`` of u_f (owned and ghost, 0 but on the
         interface), as an array of u_f, by the solver of the mesh motion, with whatever
         ``mesh_motion_options`` set: a factorization reused from the update, or an iterative solve. The
         mesh motion is linear, so this is the derivative of u_f with respect to its interface values in that
-        direction. u_f and the other functions of the mesh motion are left as they were."""
+        direction. u_f and the other functions of the mesh motion are left as they were. A nonlinear mesh
+        motion has no such derivative here, so this raises ``NotImplementedError`` for one."""
+        if self.nonlinear:
+            raise NotImplementedError("extend needs a linear mesh motion")
         unknowns = self.mesh_motion.unknowns
         saved = [w.x.array.copy() for w in unknowns]
         saved_bc = self.u_f_bc_func.x.array.copy()
@@ -156,6 +171,8 @@ class DisplacementUpdate:
         return result
 
     def description(self) -> str:
+        if self.nonlinear:
+            return f"{self._mesh_motion_name}, with the SNES options {self.mesh_motion.solver_options}"
         default = default_mesh_motion_description(self.mesh_motion_options, self.fields.U_f.dofmap.index_map_bs)
         if default is not None:
             return f"{self._mesh_motion_name}, {default}"

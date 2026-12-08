@@ -1,3 +1,5 @@
+import functools
+
 import numpy as np
 import pytest
 from mpi4py import MPI
@@ -13,7 +15,13 @@ from restart_helpers import (
 )
 
 from xfsi_solver.fsi.materials import MR3_FSI2_MATCHED, MR3_FSI2_MATCHED_C11_0
-from xfsi_solver.mesh_motion import biharmonic_c0ip_mesh_motion, harmonic_mesh_motion
+from xfsi_solver.mesh_motion import (
+    NONLINEAR_EXACT_OPTIONS,
+    NONLINEAR_ONE_STEP_OPTIONS,
+    biharmonic_c0ip_mesh_motion,
+    harmonic_mesh_motion,
+    stiffened_harmonic_mesh_motion,
+)
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS, DEFAULT_ITERATIVE_SOLVER_OPTIONS
 from xfsi_solver.solvers import fsi2_biharmonic_mixed
 from xfsi_solver.solvers.fsi2_simplified import solve
@@ -166,6 +174,45 @@ def test_fsi2_simplified_other_mesh_motions(output_dirs, tmp_path, mesh_motion_t
     same = np.setdiff1d(np.arange(NUM_COLUMNS), START_ROW_NEW_COLUMNS)
     np.testing.assert_allclose(continued[0, same], mixed[-1, same], rtol=1e-6, atol=0)
     assert continued[-1, 0] == pytest.approx(4 * dt_val)
+
+
+def test_fsi2_simplified_stiffened_harmonic_mesh_motion(output_dirs, tmp_path):
+    """The stiffened harmonic mesh motion, nonlinear, solved exactly or by one Newton step in every update,
+    gives nearly the QoIs of the harmonic one from rest, where the fluid mesh is barely deformed, and both
+    reach the same state once Newton has converged. Every mesh motion solve is logged, labelled by its step:
+    the exact solves leave no residual."""
+    dt_val = 0.0025
+
+    def run(name, **kwargs):
+        qoi_path = output_dirs["qoi"] / f"{name}.txt"
+        solve(
+            mesh_path=MESH,
+            T=3 * dt_val,
+            dt_val=dt_val,
+            output_path=str(output_dirs["pv"] / f"{name}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            solver_options=CONVERGED_SOLVER_OPTIONS,
+            **kwargs,
+        )
+        return np.loadtxt(qoi_path, ndmin=2)
+
+    harmonic = run("harmonic", mesh_motion_type=harmonic_mesh_motion)
+    results, logs = {}, {}
+    for name, options in [("exact", NONLINEAR_EXACT_OPTIONS), ("one_step", NONLINEAR_ONE_STEP_OPTIONS)]:
+        logs[name] = tmp_path / f"{name}_mesh_motion.txt"
+        mesh_motion_type = functools.partial(stiffened_harmonic_mesh_motion, log_path=logs[name])
+        results[name] = run(name, mesh_motion_type=mesh_motion_type, mesh_motion_options=options)
+    np.testing.assert_allclose(results["exact"], harmonic, rtol=1e-4, atol=0)
+    np.testing.assert_allclose(results["one_step"], results["exact"], rtol=1e-6, atol=0)
+
+    if MPI.COMM_WORLD.rank == 0:
+        exact = np.genfromtxt(logs["exact"], names=True, delimiter="\t", ndmin=1)
+        one_step = np.genfromtxt(logs["one_step"], names=True, delimiter="\t", ndmin=1)
+        for rows in (exact, one_step):
+            np.testing.assert_allclose(np.unique(rows["t"]), dt_val * np.arange(1, 4))
+            assert np.all(rows["call"][rows["t"] == dt_val] == np.arange(np.sum(rows["t"] == dt_val)))
+        assert np.all(exact["residual_after"] < 1e-10)
+        np.testing.assert_array_equal(one_step["iterations"], 1)
 
 
 @pytest.mark.parametrize("ranks", [(1, 1), (2, 3)], ids=["serial", "2_to_3_ranks"])

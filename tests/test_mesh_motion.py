@@ -9,10 +9,13 @@ from petsc4py import PETSc
 from restart_helpers import run_mpi_python
 
 from xfsi_solver.mesh_motion import (
+    NONLINEAR_EXACT_OPTIONS,
+    NONLINEAR_ONE_STEP_OPTIONS,
     biharmonic_c0ip_mesh_motion,
     biharmonic_mixed_mesh_motion,
     default_mesh_motion_solver_options,
     harmonic_mesh_motion,
+    stiffened_harmonic_mesh_motion,
 )
 
 MESH = "data/meshes/fsi2/mesh_sec_coarse.xdmf"
@@ -208,3 +211,77 @@ def test_solver_options_replace_those_of_an_earlier_problem():
     earlier_only = {f"mesh_motion_{key}" for key in WHOLE_SYSTEM_LU} - default
     assert default <= kept
     assert not kept & earlier_only
+
+
+# The stiffened harmonic mesh motion, -div(J^(-alpha) grad u) = 0
+
+
+def _stiffened(solver_options, alpha=1.0, log_path=None, scale=1.0):
+    u, g, bc = _setup()
+    g.interpolate(lambda x: scale * _bend(x))
+    mesh_motion = stiffened_harmonic_mesh_motion(u, [bc], solver_options=solver_options, alpha=alpha, log_path=log_path)
+    return u, mesh_motion
+
+
+def test_stiffened_harmonic_without_stiffening_is_harmonic():
+    """With alpha = 0 the stiffened harmonic mesh motion is the harmonic one, solved in one Newton step."""
+    u_harmonic = _solve_bend("harmonic", None)
+    u, mesh_motion = _stiffened(NONLINEAR_ONE_STEP_OPTIONS, alpha=0.0)
+    mesh_motion.solve()
+    mesh_motion.destroy()
+    np.testing.assert_allclose(
+        u.x.array, u_harmonic.x.array, rtol=0, atol=RTOL_TO_MAX * np.abs(u_harmonic.x.array).max()
+    )
+
+
+def test_stiffened_harmonic_reproduces_translation():
+    """A translation has J = 1 and zero gradient, so it solves the stiffened problem too."""
+    u, g, bc = _setup()
+    g.interpolate(lambda x: np.vstack([np.full_like(x[0], 0.1), np.full_like(x[0], -0.2)]))
+    mesh_motion = stiffened_harmonic_mesh_motion(u, [bc])
+    mesh_motion.solve()
+    np.testing.assert_allclose(
+        u.x.array.reshape(-1, 2), np.broadcast_to([0.1, -0.2], (u.x.array.size // 2, 2)), atol=1e-10
+    )
+    mesh_motion.destroy()
+
+
+def test_stiffened_harmonic_exact_solve_and_one_step(tmp_path):
+    """The exact solve, by Newton's method, converges quadratically and differs from the harmonic solution,
+    since the bend compresses some cells to half their area. Repeated single steps (ksponly) are Newton's
+    method one step at a time: the first leaves a residual, a few more reach the exact solution. Every solve is
+    logged."""
+    scale = 1.0  # the harmonic J goes down to 0.53, so the stiffening changes u by 3%
+    u_exact, exact = _stiffened(NONLINEAR_EXACT_OPTIONS, scale=scale, log_path=tmp_path / "exact.txt")
+    exact.solve()
+    assert 2 <= exact.solver.getIterationNumber() <= 8
+    assert exact.residual_norm() < 1e-10
+    exact.destroy()
+
+    u_harmonic, harmonic = _stiffened(NONLINEAR_ONE_STEP_OPTIONS, alpha=0.0, scale=scale)
+    harmonic.solve()
+    harmonic.destroy()
+    size = np.abs(u_exact.x.array).max()
+    assert np.abs(u_exact.x.array - u_harmonic.x.array).max() > 1e-4 * size
+
+    u, one_step = _stiffened(NONLINEAR_ONE_STEP_OPTIONS, scale=scale, log_path=tmp_path / "one_step.txt")
+    one_step.start_step(0.5)
+    residuals = []
+    for _ in range(6):
+        one_step.solve()
+        residuals.append(one_step.residual_norm())
+    one_step.destroy()
+    assert residuals[0] > 1e-8
+    assert residuals[-1] < 1e-10
+    np.testing.assert_allclose(u.x.array, u_exact.x.array, rtol=0, atol=1e-10 * size)
+
+    if MPI.COMM_WORLD.rank == 0:
+        rows = np.genfromtxt(tmp_path / "one_step.txt", names=True, delimiter="\t", ndmin=1)
+        assert len(rows) == 6
+        np.testing.assert_array_equal(rows["call"], np.arange(6))
+        np.testing.assert_array_equal(rows["t"], 0.5)
+        np.testing.assert_array_equal(rows["iterations"], 1)
+        np.testing.assert_allclose(rows["residual_after"], residuals, rtol=1e-6)
+        np.testing.assert_allclose(rows["residual_before"][1:], residuals[:-1], rtol=1e-6)
+        exact_rows = np.genfromtxt(tmp_path / "exact.txt", names=True, delimiter="\t", ndmin=1)
+        assert exact_rows["residual_after"][0] < 1e-10
