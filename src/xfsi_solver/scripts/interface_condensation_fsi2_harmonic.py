@@ -53,6 +53,10 @@ derivative C kept in the columns of the interior mesh nodes within R of either t
 corner of the beam the exact Jacobian's dependence on the mesh motion is singular, so these test how much
 of interface ALE's loop gain comes from the nodes around the corners.
 
+With ``--benchmark FSI1|FSI2|FSI3``, the solid and fluid parameters and the mean inflow velocity are those
+of that benchmark of Turek and Hron (``FSI_parameters``), for the analysis and the Newton runs alike; without
+it, they are the solver's defaults, which are those of FSI2.
+
 With ``--pressure-shift`` P_s, the Jacobian is instead taken at the state after the step with P_s added to
 the pressure everywhere: the same flow at a mean pressure higher by P_s, which is not a solution, since the
 solid does not carry the extra load, but whose Jacobian differs from that at the solution only by P_s
@@ -719,6 +723,8 @@ class Analysis:
             entry = {
                 "rho_K": float(np.abs(eigenvalues[order[0]])),
                 "contraction": contraction.get(name),
+                # all eigenvalues of K, by decreasing |lambda|
+                "spectrum": [[float(e.real), float(e.imag)] for e in eigenvalues[order]],
                 "eigenvalues": [[float(e.real), float(e.imag)] for e in eigenvalues[order[:8]]],
                 "norm2_K": norm2(K),
                 "norm2_L": norm2(stacked(P)),
@@ -979,6 +985,16 @@ def _relative(a: PETSc.Mat, b: PETSc.Mat) -> float:
     return result
 
 
+def _benchmark_parameters(args) -> dict:
+    """The solver arguments of ``args.benchmark``, or none for the solver's defaults."""
+    if args.benchmark is None:
+        return {}
+    from xfsi_solver.component_benchmarks.benchmark_parameters import FSI_parameters
+
+    parameters = FSI_parameters[args.benchmark]
+    return {name: parameters[name] for name in ("rho_s", "nu_s", "mu_s", "rho_f", "nu_f", "U_bar")}
+
+
 def run(args) -> None:
     from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import solve
 
@@ -1011,6 +1027,7 @@ def run(args) -> None:
         jacobian_callback=analysis,
         plot_matrices=True,
         plot_matrices_dir=str(out_dir / "solver"),
+        **_benchmark_parameters(args),
     )
     if comm.rank == 0:
         result = {
@@ -1018,6 +1035,7 @@ def run(args) -> None:
             "initial_state_dir": args.initial_state_dir,
             "dt": args.dt,
             "t": args.t0 + args.dt,
+            "benchmark": args.benchmark,
             "outlet_pressure": args.outlet_pressure,
             "pressure_shift": args.pressure_shift,
             **analysis.result,
@@ -1277,6 +1295,7 @@ def _solve_newton(args, out_dir: Path, options: dict) -> None:
         snes_stol=0.0,
         snes_max_it=args.snes_max_it,
         **options,
+        **_benchmark_parameters(args),
     )
 
 
@@ -1370,6 +1389,9 @@ def main():
     parser.add_argument("--dt", type=float, default=0.0025)
     parser.add_argument("--outlet-pressure", type=float, default=0.0)
     parser.add_argument("--pressure-shift", type=float, default=0.0)
+    parser.add_argument(
+        "--benchmark", choices=("FSI1", "FSI2", "FSI3"), help="the parameters of this benchmark of Turek and Hron"
+    )
     parser.add_argument(
         "--corner-patches",
         type=float,
