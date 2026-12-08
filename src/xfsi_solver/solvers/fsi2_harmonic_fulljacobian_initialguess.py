@@ -78,23 +78,50 @@ FLUID_ALE_TERMS = ("fluid inertia", "mesh transport", "fluid convection", "fluid
 
 
 def _relabelling(mesh, V, v, F_u, J_mat, first_row, off_own):
-    """A function that returns, at the current state, the matrix G in the layout of the Jacobian that
-    relabels the velocity when the mesh nodes move: if node k moves by du_k while the flow in space stays
-    the same, the velocity at node k changes by grad_x v(x_k) du_k, with grad_x v = grad(v) F(u)^-1 the
-    gradient in the current configuration. G holds these blocks, in the rows of v and the columns of u at
-    each owned node, which the same element numbers alike in both. grad_x v is discontinuous across cells,
-    and is interpolated at each node from one of its cells."""
+    """A function ``relabelling(average=True)`` that returns, at the current state, the matrix G in the layout
+    of the Jacobian that relabels the velocity when the mesh nodes move: if node k moves by du_k while the
+    flow in space stays the same, the velocity at node k changes by grad_x v(x_k) du_k, with
+    grad_x v = grad(v) F(u)^-1 the gradient in the current configuration. G holds these blocks, in the rows
+    of v and the columns of u at each owned node, which the same element numbers alike in both.
+
+    grad_x v is discontinuous across cells. With ``average`` it is the mean at each node of its values in
+    the cells around the node, each cell weighted alike; without, it is interpolated into V, which takes
+    the value at each node from one of its cells."""
     gdim = mesh.geometry.dim
     grad_x_v = ufl.grad(v) * ufl.inv(F_u)
     points = V.element.interpolation_points
     expressions = [dolfinx.fem.Expression(grad_x_v[:, b], points) for b in range(gdim)]
+    gradient = dolfinx.fem.Expression(grad_x_v, points)
     columns = [dolfinx.fem.Function(V) for _ in range(gdim)]
+    weights = dolfinx.fem.Function(V)
     num_nodes = V.dofmap.index_map.size_local
     num_rows = J_mat.getLocalSize()[0]
+    cells = np.arange(mesh.topology.index_map(mesh.topology.dim).size_local, dtype=np.int32)
+    # The dofs of V of each owned cell, in the order of the interpolation points
+    cell_dofs = V.dofmap.list[cells]
 
-    def relabelling() -> PETSc.Mat:
-        for column, expression in zip(columns, expressions, strict=True):
-            column.interpolate(expression)
+    def averaged() -> None:
+        """columns[b] = the mean of d v_a / d x_b at each node over the owned cells of all ranks."""
+        values = gradient.eval(mesh, cells).reshape(len(cells), points.shape[0], gdim, gdim)
+        weights.x.array[:] = 0.0
+        for b, column in enumerate(columns):
+            column.x.array[:] = 0.0
+            sums = column.x.array.reshape(-1, gdim)
+            np.add.at(sums, cell_dofs.ravel(), values[:, :, :, b].reshape(-1, gdim))
+        np.add.at(weights.x.array.reshape(-1, gdim), cell_dofs.ravel(), 1.0)
+        for function in (*columns, weights):
+            function.x.scatter_reverse(dolfinx.la.InsertMode.add)
+        for column in columns:
+            nonzero = weights.x.array > 0
+            column.x.array[nonzero] /= weights.x.array[nonzero]
+            column.x.scatter_forward()
+
+    def relabelling(average: bool = True) -> PETSc.Mat:
+        if average:
+            averaged()
+        else:
+            for column, expression in zip(columns, expressions, strict=True):
+                column.interpolate(expression)
         # Row (k, a) of v holds d v_a / d x_b at node k in the column (k, b) of u, for each b
         rows_v = off_own[1] + gdim * np.arange(num_nodes)[:, None] + np.arange(gdim)
         counts = np.zeros(num_rows, dtype=PETSc.IntType)
@@ -295,9 +322,9 @@ def solve(
       of ``interface_pressure_traction_jacobian``, the same derivative moved to the columns of v by the
       kinematic relation, which the Jacobian holds with that option.
 
-    With the same element for u and v, it also holds "relabelling", a function that returns, at the
-    current state, the matrix G in the layout of the Jacobian that relabels the velocity when the mesh
-    nodes move (``_relabelling``).
+    With the same element for u and v, it also holds "relabelling", a function ``relabelling(average=True)``
+    that returns, at the current state, the matrix G in the layout of the Jacobian that relabels the
+    velocity when the mesh nodes move (``_relabelling``).
 
     With ``condense_solid=True``, it also holds "interface_ale", the
     ``xfsi_solver.tools.interface_ale.InterfaceALE`` of ``interface_ale``, whose ``add(J)`` adds its

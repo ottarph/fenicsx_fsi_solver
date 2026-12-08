@@ -410,7 +410,7 @@ class Analysis:
         result["loop_gain"] = self._loop_gain(
             condensed_vp, exact_vp, missing, pieces, relabelled, split_rows, list(C), result["contraction"]
         )
-        for obj in (*pieces.values(), *(relabelled or ())):
+        for obj in (*pieces.values(), *(m for pair in (relabelled or {}).values() for m in pair)):
             obj.destroy()
 
         # Plots: the matrices in the layout of the Jacobian, before and after the kinematic condensation, and
@@ -450,7 +450,8 @@ class Analysis:
         themselves. Returns the block tables (``_block_table``) by part ("u_i", "u_f", and "both", the
         sum), term ("pressure traction T" and "pressure - T" too) and block; the pieces by (part, term),
         over (v, p); and, when the solver gives the relabelling G, G X[u_f] and J_c G X[u_f] over (v, p)
-        (``_loop_gain``), or None. The caller destroys the pieces and these."""
+        (``_loop_gain``) for G from averaged nodal gradients and from one cell per node, or None. The
+        caller destroys the pieces and these."""
         comm = J_c.getComm()
         index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
         E, X = displacement_extension(nest_view, J_c)
@@ -505,19 +506,22 @@ class Analysis:
             total.destroy()
         # The relabelling of the velocity by the interior mesh motion of a step of v, G X[u_f], and J_c times
         # it, over (v, p)
+        # with the gradient of v averaged at each node over its cells, and taken from one of them
         relabelled = None
         if "relabelling" in nest_view.data:
-            G = nest_view.data["relabelling"]()
+            relabelled = {}
             u_f_is, X_f = parts["u_f"]
-            G_f = G.createSubMatrix(rows_all, u_f_is)
-            GX = G_f.matMult(X_f)
-            JGX = J_c.matMult(GX)
-            relabelled = tuple(
-                _filtered(mat.createSubMatrix(vp_is, vp_is), removed, f"relabelling_{name}", scale)
-                for name, mat in (("GX", GX), ("J_c_GX", JGX))
-            )
-            for obj in (G, G_f, GX, JGX):
-                obj.destroy()
+            for variant, average in (("averaged", True), ("one_cell", False)):
+                G = nest_view.data["relabelling"](average=average)
+                G_f = G.createSubMatrix(rows_all, u_f_is)
+                GX = G_f.matMult(X_f)
+                JGX = J_c.matMult(GX)
+                relabelled[variant] = tuple(
+                    _filtered(mat.createSubMatrix(vp_is, vp_is), removed, f"relabelling_{variant}_{name}", scale)
+                    for name, mat in (("GX", GX), ("J_c_GX", JGX))
+                )
+                for obj in (G, G_f, GX, JGX):
+                    obj.destroy()
         for obj in (E, X, rows_all, cols_all, vp_is, pressure_without_T):
             obj.destroy()
         for _, X_part in parts.values():
@@ -543,7 +547,9 @@ class Analysis:
         by du_f while the flow in space stays the same, the velocity at each node changes by
         G du_f = grad_x v du_f, and the residual does not change but for the discretisation, so
         C[:, u_f] du_f + J_c[:, v] G du_f = 0. With du_f = -X[u_f] s, the u_f part of L is then
-        J_c G X[u_f], which S_exact maps to the relabelling G X[u_f] in v_f alone, with no interface move.
+        J_c G X[u_f], which S_exact maps to the relabelling G X[u_f] in v_f alone, with no interface move. G is
+        tried with the gradient of v averaged at each node over its cells ("averaged") and taken from one of
+        them ("one_cell").
         Returns a dict for ``analysis.json``. Collective, but gathers dense columns of v_i on every rank: run
         on one rank."""
         from xfsi_solver.tools.condensation import _lu
@@ -658,16 +664,20 @@ class Analysis:
         }
 
         if relabelled is not None:
-            GX, JGX = relabelled
             L_f = _sum(pieces[("u_f", t)] for t in terms)
-            L_f_cols, JGX_cols, GX_cols = {}, {}, {}
-            for out, mat in ((L_f_cols, L_f), (JGX_cols, JGX), (GX_cols, GX)):
+            W_f, L_f_cols = solve(ksp_exact, L_f)
+            L_f_all = stacked(L_f_cols)
+            result["relabelling"] = {}
+            relabelling_v_f = {}
+        for variant, (GX, JGX) in (relabelled or {}).items():
+            JGX_cols, GX_cols = {}, {}
+            for out, mat in ((JGX_cols, JGX), (GX_cols, GX)):
                 groups, dense = columns(mat)
                 out.update(groups)
                 dense.destroy()
-            W_f, _ = solve(ksp_exact, L_f)
-            L_f_all, JGX_all = stacked(L_f_cols), stacked(JGX_cols)
-            result["relabelling"] = {
+            relabelling_v_f[variant] = GX_cols["v_f"]
+            JGX_all = stacked(JGX_cols)
+            result["relabelling"][variant] = {
                 # the u_f part of L against J_c G X[u_f], by row group and in all
                 "residual": {
                     "all": norm2(L_f_all - JGX_all) / norm2(L_f_all),
@@ -685,6 +695,11 @@ class Analysis:
                     "move_by_group": {group: norm2(W_f[group]) for group in split_rows},
                 },
             }
+        if relabelled is not None:
+            # how far the two gradients differ, on the relabelling of the steps
+            result["relabelling"]["averaged_against_one_cell"] = norm2(
+                relabelling_v_f["averaged"] - relabelling_v_f["one_cell"]
+            ) / norm2(relabelling_v_f["one_cell"])
             L_f.destroy()
 
         for obj in (ksp_exact, v_i_is, rows_is):
