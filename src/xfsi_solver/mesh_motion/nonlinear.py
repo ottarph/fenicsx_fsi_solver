@@ -142,6 +142,23 @@ class NonlinearMeshMotion:
         self._problem.solver.destroy()
 
 
+def cell_volume_ratio(mesh: dolfinx.mesh.Mesh) -> dolfinx.fem.Function:
+    """The volume (area in 2D) of each cell of ``mesh`` over the largest cell volume, as a DG0 function, in
+    (0, 1]. The volumes are integrated over the cells as they are, so curved cells count with their true
+    volume. Collective."""
+    Q = dolfinx.fem.functionspace(mesh, ("DG", 0))
+    volumes = dolfinx.fem.petsc.assemble_vector(dolfinx.fem.form(ufl.TestFunction(Q) * ufl.dx(domain=mesh)))
+    volumes.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+    ratio = dolfinx.fem.Function(Q, name="cell_volume_ratio")
+    num_owned = Q.dofmap.index_map.size_local
+    local = volumes.getArray(readonly=True)[:num_owned]
+    largest = mesh.comm.allreduce(local.max() if num_owned else 0.0, op=MPI.MAX)
+    ratio.x.array[:num_owned] = local / largest
+    ratio.x.scatter_forward()
+    volumes.destroy()
+    return ratio
+
+
 def stiffened_harmonic_mesh_motion(
     u: dolfinx.fem.Function,
     bcs: list[dolfinx.fem.DirichletBC],
@@ -150,14 +167,19 @@ def stiffened_harmonic_mesh_motion(
     petsc_options_prefix: str = "mesh_motion_",
     max_quadrature_degree: int | None = None,
     alpha: float = 1.0,
+    beta: float = 0.0,
     log_path: str | Path | None = None,
 ) -> NonlinearMeshMotion:
-    """The displacement ``u`` of the mesh it lives on, solving -div(J^(-alpha) grad(u)) = 0, with J =
-    det(I + grad(u)), and the Dirichlet conditions ``bcs``, which should hold on the whole boundary.
+    """The displacement ``u`` of the mesh it lives on, solving -div((|K| / |K|_max)^(-beta) J^(-alpha) grad(u))
+    = 0, with J = det(I + grad(u)), |K| the volume of a cell of the mesh, |K|_max the largest, and the Dirichlet
+    conditions ``bcs``, which should hold on the whole boundary.
 
     The stiffness J^(-alpha) grows where the mesh is compressed by its displacement and tends to infinity as a
-    cell degenerates, which resists inversion; it makes the problem nonlinear. With ``alpha = 0`` it is the
-    harmonic mesh motion. ``solver_options``, ``petsc_options_prefix`` and ``log_path`` are those of
+    cell degenerates, which resists inversion; it makes the problem nonlinear. The factor (|K| / |K|_max)^(-beta)
+    makes the small cells, which a mesh usually has where the boundary moves most, such as at the corners of
+    a structure, stiffer than the large ones, so that the larger cells further away take up more of the
+    deformation; it is fixed, computed once on the mesh as it is. With ``alpha = beta = 0`` it is the harmonic
+    mesh motion. ``solver_options``, ``petsc_options_prefix`` and ``log_path`` are those of
     :class:`NonlinearMeshMotion`; ``max_quadrature_degree`` caps the quadrature degree of the form, as
     ``tools.quadrature.cap_quadrature_degree`` does. J^(-alpha) is not polynomial, so UFL's estimate is that
     of J with the power rounded; give a cap to control it.
@@ -166,7 +188,10 @@ def stiffened_harmonic_mesh_motion(
     mesh = U.mesh
     du = ufl.TestFunction(U)
     J = ufl.det(ufl.Identity(mesh.geometry.dim) + ufl.grad(u))
-    F = J ** (-alpha) * ufl.inner(ufl.grad(u), ufl.grad(du)) * ufl.Measure("dx", domain=mesh)
+    stiffness = J ** (-alpha)
+    if beta != 0.0:
+        stiffness = cell_volume_ratio(mesh) ** (-beta) * stiffness
+    F = stiffness * ufl.inner(ufl.grad(u), ufl.grad(du)) * ufl.Measure("dx", domain=mesh)
     F = cap_quadrature_degree(F, max_quadrature_degree)
     return NonlinearMeshMotion(
         F, u, bcs, solver_options=solver_options, petsc_options_prefix=petsc_options_prefix, log_path=log_path

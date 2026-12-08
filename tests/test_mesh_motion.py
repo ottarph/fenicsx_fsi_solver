@@ -4,6 +4,7 @@ import dolfinx
 import dolfinx.fem.petsc
 import numpy as np
 import pytest
+import ufl
 from mpi4py import MPI
 from petsc4py import PETSc
 from restart_helpers import run_mpi_python
@@ -17,6 +18,7 @@ from xfsi_solver.mesh_motion import (
     harmonic_mesh_motion,
     stiffened_harmonic_mesh_motion,
 )
+from xfsi_solver.mesh_motion.nonlinear import cell_volume_ratio
 
 MESH = "data/meshes/fsi2/mesh_sec_coarse.xdmf"
 FLUID = 2  # cell tag of the fluid in the FSI mesh
@@ -216,10 +218,12 @@ def test_solver_options_replace_those_of_an_earlier_problem():
 # The stiffened harmonic mesh motion, -div(J^(-alpha) grad u) = 0
 
 
-def _stiffened(solver_options, alpha=1.0, log_path=None, scale=1.0):
+def _stiffened(solver_options, alpha=1.0, log_path=None, scale=1.0, beta=0.0):
     u, g, bc = _setup()
     g.interpolate(lambda x: scale * _bend(x))
-    mesh_motion = stiffened_harmonic_mesh_motion(u, [bc], solver_options=solver_options, alpha=alpha, log_path=log_path)
+    mesh_motion = stiffened_harmonic_mesh_motion(
+        u, [bc], solver_options=solver_options, alpha=alpha, beta=beta, log_path=log_path
+    )
     return u, mesh_motion
 
 
@@ -285,3 +289,33 @@ def test_stiffened_harmonic_exact_solve_and_one_step(tmp_path):
         np.testing.assert_allclose(rows["residual_before"][1:], residuals[:-1], rtol=1e-6)
         exact_rows = np.genfromtxt(tmp_path / "exact.txt", names=True, delimiter="\t", ndmin=1)
         assert exact_rows["residual_after"][0] < 1e-10
+
+
+def test_stiffened_harmonic_cell_volume_stiffening():
+    """The cell-volume factor is 1 on the largest cell and a translation still solves the problem. It makes
+    the small cells, near the flag, stiffer, so they are compressed less: the smallest J rises."""
+    u, g, bc = _setup()
+    ratio = cell_volume_ratio(u.function_space.mesh)
+    num_owned = ratio.function_space.dofmap.index_map.size_local
+    assert MPI.COMM_WORLD.allreduce(ratio.x.array[:num_owned].max(), op=MPI.MAX) == pytest.approx(1.0)
+    assert np.all(ratio.x.array > 0)
+
+    g.interpolate(lambda x: np.vstack([np.full_like(x[0], 0.1), np.full_like(x[0], -0.2)]))
+    mesh_motion = stiffened_harmonic_mesh_motion(u, [bc], beta=1.0)
+    mesh_motion.solve()
+    np.testing.assert_allclose(
+        u.x.array.reshape(-1, 2), np.broadcast_to([0.1, -0.2], (u.x.array.size // 2, 2)), atol=1e-10
+    )
+    mesh_motion.destroy()
+
+    def smallest_J(beta):
+        u, mesh_motion = _stiffened(NONLINEAR_EXACT_OPTIONS, beta=beta)
+        mesh_motion.solve()
+        assert mesh_motion.residual_norm() < 1e-10
+        mesh_motion.destroy()
+        Q = dolfinx.fem.functionspace(u.function_space.mesh, ("DG", 2))
+        J = dolfinx.fem.Function(Q)
+        J.interpolate(dolfinx.fem.Expression(ufl.det(ufl.Identity(2) + ufl.grad(u)), Q.element.interpolation_points))
+        return MPI.COMM_WORLD.allreduce(J.x.array.min(), op=MPI.MIN)
+
+    assert smallest_J(1.0) > smallest_J(0.0)

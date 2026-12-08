@@ -36,7 +36,8 @@ def main():
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--T", type=float, required=True)
     parser.add_argument("--dt", type=float, default=0.0025)
-    parser.add_argument("--alpha", type=float, default=1.0, help="the stiffening exponent")
+    parser.add_argument("--alpha", type=float, default=1.0, help="the exponent of the stiffening by J")
+    parser.add_argument("--beta", type=float, default=0.0, help="the exponent of the stiffening by cell volume")
     parser.add_argument("--gamma-reassemble", type=float, default=0.05, help="negative for none (reassemble always)")
     parser.add_argument("--mesh", default="data/meshes/fsi2/mesh_sec.xdmf")
     parser.add_argument("--initial-state-dir", help="start from the latest checkpoint in this directory")
@@ -51,7 +52,7 @@ def main():
         mesh_motion_type = biharmonic_mixed_mesh_motion
     else:
         mesh_motion_type = functools.partial(
-            stiffened_harmonic_mesh_motion, alpha=args.alpha, log_path=run_dir / "mesh_motion.txt"
+            stiffened_harmonic_mesh_motion, alpha=args.alpha, beta=args.beta, log_path=run_dir / "mesh_motion.txt"
         )
     solve(
         mesh_path=args.mesh,
