@@ -14,12 +14,15 @@
 #                      gradient of its size in the first step, and reaches the interface only in part);
 #                      plotted at SHIFT_PLOT_PRESSURES
 #   newton/<variant>_P<P0>/  STEPS steps with Newton on each Jacobian, to snes_atol 1e-10
+#   dennis_more/<variant>_P<P0>/  the same with the Jacobian made from the full one at each iterate, and the
+#                      action of what each approximation leaves out on the steps (--dennis-more), at
+#                      DENNIS_MORE_PRESSURES
 #   summary/, summary_shift/  the contraction factors and the parts each approximation leaves out
 #                      against the outlet pressure or the shift, and the terms of C
 #
-# Every run is one rank, and they run at once: with the defaults 14 analysis and 12 Newton runs, so 26
-# cores, and about 3 GB per analysis run for the exact condensation. The solvers run from the source of
-# COMMIT, exported into a temporary directory, so the results stay tied to it. The mesh and the start
+# Every run is one rank, and they run at once: with the defaults 14 analysis, 12 Newton and 12 Dennis-More
+# runs, so 38 cores, and about 3 GB per analysis run for the exact condensation. The solvers run from the
+# source of COMMIT, exported into a temporary directory, so the results stay tied to it. The mesh and the start
 # state are read from the checkout. OUT_DIR, by default output/interface_condensation/<short hash>/, must
 # not exist. Run it on a workstation from anywhere, detached for a run longer than a few minutes:
 #
@@ -42,6 +45,7 @@ OTHER_PRESSURES=${OTHER_PRESSURES-2800 5600 22400 44800}
 NEWTON_PRESSURES=${NEWTON_PRESSURES-0 11200 89600}
 SHIFT_PLOT_PRESSURES=${SHIFT_PLOT_PRESSURES-11200 89600}
 SHIFT_PRESSURES=${SHIFT_PRESSURES-2800 5600 22400 44800}
+DENNIS_MORE_PRESSURES=${DENNIS_MORE_PRESSURES-0 11200 89600}
 STEPS=${STEPS:-3}
 
 [[ -f $MESH ]] || { echo "Mesh $MESH not found" >&2; exit 1; }
@@ -90,6 +94,12 @@ for P in $NEWTON_PRESSURES; do
     for V in full J_0 traction interface_ale; do
         run "newton_${V}_P$P" --newton-variant "$V" --steps "$STEPS" --outlet-pressure "$P" \
             --out-dir "$OUT_DIR/newton/${V}_P$P" & pids+=($!)
+    done
+done
+for P in $DENNIS_MORE_PRESSURES; do
+    for V in full J_0 traction interface_ale; do
+        run "dennis_more_${V}_P$P" --newton-variant "$V" --dennis-more --steps "$STEPS" --outlet-pressure "$P" \
+            --snes-max-it 100 --out-dir "$OUT_DIR/dennis_more/${V}_P$P" & pids+=($!)
     done
 done
 failed=0

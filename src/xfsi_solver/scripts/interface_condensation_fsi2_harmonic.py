@@ -70,7 +70,9 @@ minute and 3 GB.
 
 ``--newton-variant`` instead runs ``--steps`` time steps with Newton on one Jacobian, "full", "J_0"
 (``J_0_jacobian_hook``), "traction" (``interface_pressure_traction_jacobian``) or "interface_ale"
-(``interface_ale``), to a strict tolerance, and keeps only the Newton log, ``newton.txt``.
+(``interface_ale``), to a strict tolerance, and keeps only the Newton log, ``newton.txt``. With
+``--dennis-more`` too, the Jacobian is made from the full one at each iterate by ``DennisMore``, which
+measures the action of what each approximation leaves out on the Newton steps, into ``dennis_more.json``.
 
 ``--summarize DIR ...`` instead reads the ``analysis.json`` of the runs in the directories and plots
 the parts each approximation leaves out against the outlet pressure, and the terms of C, into the
@@ -668,8 +670,182 @@ def run(args) -> None:
 NEWTON_VARIANTS = ("full", "J_0", "traction", "interface_ale")
 
 
+class DennisMore:
+    """A ``jacobian_callback`` that makes Newton solve with the Jacobian ``variant`` ("full", "J_0",
+    "traction" or "interface_ale"), made from the full Jacobian J_c at each iterate as ``Analysis``
+    makes it, and measures at each step s_k = x_(k+1) - x_k the action on s_k of what each
+    approximation leaves out of J_c at x_k, D = J_c - B: D s_k, all of the approximations on the same
+    steps, those of ``variant``.
+
+    By the Dennis-More characterisation, what matters for Newton with B in place of J is not D but its
+    action on the steps: the residual after the step is F(x_k + s_k) = F_k + J_c s_k + O(|s_k|^2) =
+    D s_k + O(|s_k|^2), since B s_k = -F_k, so |D s_k| / |F_k| is the linear part of the residual
+    reduction of the step. D lies in the (v, p) x displacement columns, and the displacement rows hold
+    exactly after each step, so D s_k depends only on the step of the interface velocity v_i: it is
+    the difference of the Schur complements into (v, p) applied to s_k.
+
+    Each record holds the time step and Newton iteration, |F_k| and |F_(k+1)|, the norms of s_k by
+    group, |J_c s_k|, and for each approximation |D s_k| by row group (v_s, v_i, v_f, p) and, as a
+    check, its difference from the sum of the terms; and for each term of C (``FLUID_ALE_TERMS``,
+    with the pressure traction T and the pressure term without it) the norms by row group of its
+    action through the u_i columns and through the u_f columns. Collective."""
+
+    def __init__(self, variant: str):
+        if variant not in NEWTON_VARIANTS:
+            raise ValueError(f"variant must be one of {NEWTON_VARIANTS}, not {variant!r}")
+        self.variant = variant
+        self.records = []
+        self.pending = None
+        self.step = 0
+        self.groups = None
+
+    def _setup(self, snes: PETSc.SNES, nest_view: NestView) -> None:
+        index_sets = dict(zip(nest_view.names, nest_view.index_sets, strict=True))
+        start = nest_view.mat.getOwnershipRange()[0]
+        v = index_sets["v"].getIndices()
+        v_s, v_i = (np.sort(nest_view.data["v_rows"][g]) for g in ("u_s", "u_int"))
+        v_f = np.setdiff1d(v, np.concatenate([v_s, v_i]))
+        local = {
+            "v_s": v_s,
+            "v_i": v_i,
+            "v_f": v_f,
+            "p": index_sets["p"].getIndices(),
+            "u_s": index_sets["u_s"].getIndices(),
+            "u_i": index_sets["u_int"].getIndices(),
+            "u_f": index_sets["u_f"].getIndices(),
+        }
+        self.groups = {name: indices - start for name, indices in local.items()}
+        self.fluid_rows = np.concatenate([index_sets["v"].getIndices(), index_sets["p"].getIndices()])
+        self.displacement = np.concatenate([local[g] for g in ("u_s", "u_i", "u_f")])
+        self.u_f = local["u_f"]
+        snes.setMonitor(self._monitor)
+
+    def __call__(self, snes: PETSc.SNES, nest_view: NestView) -> None:
+        if self.groups is None:
+            self._setup(snes, nest_view)
+        self._discard()
+        J = nest_view.mat
+        pending = {
+            "iteration": snes.getIterationNumber(),
+            "x": snes.getSolution().copy(),
+            "F": snes.getFunction()[0].norm(),
+            "J_c": J.duplicate(copy=True),
+            "C": {name: m.duplicate(copy=True) for name, m in nest_view.data["fluid_ale"].assemble().items()},
+            "T": nest_view.data["pressure_traction"].assemble()["pressure traction"].duplicate(copy=True),
+        }
+        if self.variant in ("J_0", "traction"):
+            zero_entries(J, self.fluid_rows, self.displacement)
+            if self.variant == "traction":
+                J.axpy(1.0, pending["T"], structure=PETSc.Mat.Structure.SUBSET_NONZERO_PATTERN)
+        elif self.variant == "interface_ale":
+            zero_entries(J, self.fluid_rows, self.u_f)
+        nest_view.update()
+        self.pending = pending
+
+    def _discard(self) -> None:
+        if self.pending is not None:
+            for obj in (self.pending["x"], self.pending["J_c"], *self.pending["C"].values(), self.pending["T"]):
+                obj.destroy()
+            self.pending = None
+
+    def _norms(self, vec: PETSc.Vec, names) -> dict:
+        comm = vec.getComm().tompi4py()
+        a = vec.array_r
+        return {name: float(np.sqrt(comm.allreduce(float(np.sum(a[self.groups[name]] ** 2))))) for name in names}
+
+    def _masked(self, vec: PETSc.Vec, names) -> PETSc.Vec:
+        out = vec.duplicate()
+        out.set(0.0)
+        for name in names:
+            out.array[self.groups[name]] = vec.array_r[self.groups[name]]
+        return out
+
+    def _monitor(self, snes: PETSc.SNES, its: int, fnorm: float) -> None:
+        if its == 0:
+            self.step += 1
+            self._discard()
+            return
+        if self.pending is None:
+            return
+        pending = self.pending
+        rows = ("v_s", "v_i", "v_f", "p")
+        s = snes.getSolution().copy()
+        s.axpy(-1.0, pending["x"])
+        s_i, s_f = self._masked(s, ["u_i"]), self._masked(s, ["u_f"])
+        y = s.duplicate()
+        record = {
+            "step": self.step,
+            "iteration": pending["iteration"],
+            "F": pending["F"],
+            "F_next": float(fnorm),
+            "s": {"all": s.norm(), **self._norms(s, ("v_s", "v_i", "v_f", "p", "u_s", "u_i", "u_f"))},
+        }
+        pending["J_c"].mult(s, y)
+        record["J_c_s"] = y.norm()
+        # The action of each term through the u_i and the u_f columns
+        terms = dict(pending["C"])
+        terms["pressure traction T"] = pending["T"]
+        actions = {}
+        for term, mat in terms.items():
+            for part, s_part in (("u_i", s_i), ("u_f", s_f)):
+                a = s.duplicate()
+                mat.mult(s_part, a)
+                actions[(part, term)] = a
+        pressure_without_T = {}
+        for part in ("u_i", "u_f"):
+            a = actions[(part, "pressure")].copy()
+            a.axpy(-1.0, actions[(part, "pressure traction T")])
+            pressure_without_T[(part, "pressure - T")] = a
+        actions |= pressure_without_T
+        record["terms"] = {
+            part: {term: self._norms(actions[(part, term)], rows) for term in (*terms, "pressure - T")}
+            for part in ("u_i", "u_f")
+        }
+
+        def total(keys):
+            out = s.duplicate()
+            out.set(0.0)
+            for key in keys:
+                out.axpy(1.0, actions[key])
+            return out
+
+        C_names = list(pending["C"])
+        D_s = {
+            "J_0": total([(part, t) for part in ("u_i", "u_f") for t in C_names]),
+            "traction": total(
+                [(part, t) for part in ("u_i", "u_f") for t in C_names if t != "pressure"]
+                + [(part, "pressure - T") for part in ("u_i", "u_f")]
+            ),
+            "interface_ale": total([("u_f", t) for t in C_names]),
+        }
+        # D s from J_c itself, its (v, p) rows in the displacement columns, against the sum of the terms
+        s_u = self._masked(s, ["u_s", "u_i", "u_f"])
+        pending["J_c"].mult(s_u, y)
+        direct = self._masked(y, rows)
+        record["D_s"] = {}
+        for name, vec in D_s.items():
+            entry = {"all": vec.norm(), **self._norms(vec, rows)}
+            if name == "J_0":
+                check = direct.copy()
+                check.axpy(-1.0, vec)
+                entry["check"] = check.norm() / direct.norm()
+                check.destroy()
+            record["D_s"][name] = entry
+        # B s for the variant, which is -F_k with an exact linear solve
+        pending["J_c"].mult(s, y)
+        if self.variant != "full":
+            y.axpy(-1.0, D_s[self.variant])
+        record["B_s"] = y.norm()
+        self.records.append(record)
+        for obj in (s, s_i, s_f, s_u, y, direct, *actions.values(), *D_s.values()):
+            obj.destroy()
+        self._discard()
+
+
 def run_newton(args) -> None:
-    """``--steps`` steps with Newton on the Jacobian ``args.newton_variant``, with the Newton log only."""
+    """``--steps`` steps with Newton on the Jacobian ``args.newton_variant``, with the Newton log only, or
+    with ``args.dennis_more`` the Jacobian made from the full one by ``DennisMore``, whose records go to
+    ``dennis_more.json``."""
     from xfsi_solver.solvers.fsi2_harmonic_fulljacobian_initialguess import solve
     from xfsi_solver.tools.condensation import J_0_jacobian_hook
 
@@ -677,12 +853,16 @@ def run_newton(args) -> None:
     if MPI.COMM_WORLD.rank == 0:
         out_dir.mkdir(parents=True, exist_ok=True)
     MPI.COMM_WORLD.barrier()
-    options = {
-        "full": {},
-        "J_0": {"jacobian_callback": J_0_jacobian_hook},
-        "traction": {"interface_pressure_traction_jacobian": True},
-        "interface_ale": {"interface_ale": True},
-    }[args.newton_variant]
+    if args.dennis_more:
+        dennis_more = DennisMore(args.newton_variant)
+        options = {"jacobian_callback": dennis_more}
+    else:
+        options = {
+            "full": {},
+            "J_0": {"jacobian_callback": J_0_jacobian_hook},
+            "traction": {"interface_pressure_traction_jacobian": True},
+            "interface_ale": {"interface_ale": True},
+        }[args.newton_variant]
     solve(
         mesh_path=args.mesh,
         T=args.t0 + args.steps * args.dt,
@@ -698,9 +878,19 @@ def run_newton(args) -> None:
         snes_atol=args.snes_atol,
         snes_rtol=0.0,
         snes_stol=0.0,
-        snes_max_it=30,
+        snes_max_it=args.snes_max_it,
         **options,
     )
+    if args.dennis_more and MPI.COMM_WORLD.rank == 0:
+        result = {
+            "variant": args.newton_variant,
+            "outlet_pressure": args.outlet_pressure,
+            "dt": args.dt,
+            "t0": args.t0,
+            "records": dennis_more.records,
+        }
+        (out_dir / "dennis_more.json").write_text(json.dumps(result, indent=1))
+        print(f"Wrote {out_dir / 'dennis_more.json'}")
 
 
 def summarize(directories, out_dir: Path) -> None:
@@ -800,6 +990,10 @@ def main():
     parser.add_argument("--newton-variant", choices=NEWTON_VARIANTS)
     parser.add_argument("--steps", type=int, default=3)
     parser.add_argument("--snes-atol", type=float, default=1e-10)
+    parser.add_argument("--snes-max-it", type=int, default=30)
+    parser.add_argument(
+        "--dennis-more", action="store_true", help="with --newton-variant, measure the steps (``DennisMore``)"
+    )
     args = parser.parse_args()
     if args.summarize:
         summarize(args.summarize, args.out_dir)
