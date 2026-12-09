@@ -296,6 +296,7 @@ def run(args) -> None:
         mesh_motion_type=MESH_MOTIONS[args.mesh_motion],
         gamma_reassemble=None,
         absolute_theta_shift=args.absolute_theta_shift,
+        mass_geometry_weight=args.mass_geometry_weight,
         step_callback=analysis,
     )
     if MPI.COMM_WORLD.rank == 0:
@@ -305,6 +306,7 @@ def run(args) -> None:
             "mesh_motion": args.mesh_motion,
             "nev": args.nev,
             "absolute_theta_shift": args.absolute_theta_shift,
+            "mass_geometry_weight": args.mass_geometry_weight,
             "ranks": MPI.COMM_WORLD.size,
             **analysis.result,
         }
@@ -323,6 +325,12 @@ def main():
         type=float,
         default=None,
         help="theta = 0.5 + this (0.5 for backward Euler); by default fsi2_simplified's theta = 0.5 + dt",
+    )
+    parser.add_argument(
+        "--mass-geometry-weight",
+        type=float,
+        default=0.5,
+        help="a in the time derivative's geometric factor a J + (1 - a) J_old (1 for backward Euler with J)",
     )
     parser.add_argument("--nev", type=int, default=10, help="the number of eigenvalues of each approximation")
     parser.add_argument(
