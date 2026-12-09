@@ -5,12 +5,12 @@ from newton_log_helpers import check_solver_newton_log
 from petsc4py import PETSc
 from restart_helpers import check_restart_reproduces_continuous_run, check_start_from_initial_state
 
+from xfsi_solver.fsi import newton as newton_module
 from xfsi_solver.petsc_options.fsi2d import (
     DEFAULT_DIRECT_SOLVER_OPTIONS,
     DEFAULT_ITERATIVE_SOLVER_OPTIONS,
     MUMPS_ON_SOLID,
 )
-from xfsi_solver.solvers import fsi2_incompressible
 from xfsi_solver.solvers.fsi2_incompressible import solve
 from xfsi_solver.tools import vtkhdf
 from xfsi_solver.tools.interface_ale import InterfaceALE
@@ -337,13 +337,13 @@ def test_fsi2_incompressible_rejects_invalid_interface_ale_rows(output_dirs):
 def traction_terms(monkeypatch):
     """The interface pressure traction terms the solver passes to ``jacobian_blocks``, None without them."""
     terms = []
-    jacobian_blocks = fsi2_incompressible.jacobian_blocks
+    jacobian_blocks = newton_module.jacobian_blocks
 
     def recorded(residual_blocks, unknowns, traction=None, max_quadrature_degree=None):
         terms.append(traction)
         return jacobian_blocks(residual_blocks, unknowns, traction, max_quadrature_degree)
 
-    monkeypatch.setattr(fsi2_incompressible, "jacobian_blocks", recorded)
+    monkeypatch.setattr(newton_module, "jacobian_blocks", recorded)
     return terms
 
 

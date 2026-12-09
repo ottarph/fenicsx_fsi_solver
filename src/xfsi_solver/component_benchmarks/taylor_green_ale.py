@@ -20,7 +20,7 @@ the image of the square Omega_0 = [-L/2, L/2]^2 under the prescribed displacemen
 which moves the boundary too, normal to itself, so the domain deforms. The velocity is given on the whole
 boundary by the exact solution, at the moved position chi + u_f(chi, t).
 
-The forms are those of the FSI solvers, ``FSIForms.build_residual``, on the reference square, here a mesh of
+The forms are those of the FSI solvers, ``FSIForms.residual``, on the reference square, here a mesh of
 quadrilaterals all tagged as fluid. The solid subdomain is empty, so the solid terms vanish. The mesh
 displacement u_f is interpolated from the formula above at every step, into the velocity space, so that its
 interpolation error does not limit the velocity error; there is no mesh motion solve.
@@ -49,7 +49,7 @@ import numpy as np
 import ufl
 from mpi4py import MPI
 
-from xfsi_solver.fsi.forms import FSIForms
+from xfsi_solver.fsi.forms import FSIForms, NavierStokes, StVenantKirchhoff
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.qoi import drag_lift_forms
 from xfsi_solver.tools.quadrature import cap_quadrature_degree
@@ -207,24 +207,18 @@ def solve(
         _pin_pressure_dof(P),
     ]
 
-    dt = dolfinx.fem.Constant(mesh, dt_val)
-    theta = dolfinx.fem.Constant(mesh, 0.5 + dt_val if theta_value is None else theta_value)
-    rho_f, nu_f = dolfinx.fem.Constant(mesh, 1.0), dolfinx.fem.Constant(mesh, nu)
     dx = ufl.Measure("dx", domain=mesh, subdomain_data=cell_tags)
     forms = FSIForms(
-        dv=dv,
-        dp=dp,
-        dx_fluid=dx(FLUID),
-        dx_solid=dx(SOLID),
-        rho_f=rho_f,
-        nu_f=nu_f,
-        rho_s=dolfinx.fem.Constant(mesh, 1.0),
-        mu_s=dolfinx.fem.Constant(mesh, 1.0),
-        lambda_s=dolfinx.fem.Constant(mesh, 1.0),
-        dt=dt,
-        theta=theta,
+        mesh,
+        fluid=NavierStokes(rho=1.0, nu=nu),
+        solid=StVenantKirchhoff(rho=1.0, mu=1.0, lambda_=1.0),
+        dt=dt_val,
+        theta=0.5 + dt_val if theta_value is None else theta_value,
     )
-    residual = forms.build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
+    dt, theta = forms.dt, forms.theta
+    rho_f, nu_f = forms.constants["rho_f"], forms.constants["nu_f"]
+    terms = forms.terms({"v": dv, "p": dp}, dx(FLUID), dx(SOLID))
+    residual = forms.residual(terms, v, v_old, p, u_f, u_f_old, u_s_old)
     residual = cap_quadrature_degree(residual, max_quadrature_degree)
     # The Jacobian has no pressure-pressure block, and the assembler puts the unit diagonal of the pinned
     # pressure dof only into a block that exists. A pressure mass term with a zero coefficient (a Constant, so

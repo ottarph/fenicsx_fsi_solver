@@ -1,8 +1,7 @@
 import numpy as np
 import pytest
 
-from xfsi_solver.scripts.incompressible_pressure_fsi2 import MODES, PressureRecorder, solver_options
-from xfsi_solver.solvers.fsi2_incompressible import solve
+from xfsi_solver.scripts.incompressible_pressure_fsi2 import PressureRecorder, run_mode, solver_options
 
 MESH = "data/meshes/fsi2/mesh_sec_coarse.xdmf"
 DT = 0.0025
@@ -16,7 +15,9 @@ def run(output_dirs, name, mode="J_0", outlet_pressure=0.0, steps=3, sample_step
     records = []
     recorder = PressureRecorder(records, sample_steps, at_iteration=1)
     newton = output_dirs["qoi"] / f"{name}_newton.txt"
-    solve(
+    run_mode(
+        mode,
+        recorder,
         mesh_path=MESH,
         T=steps * DT,
         dt_val=DT,
@@ -26,8 +27,6 @@ def run(output_dirs, name, mode="J_0", outlet_pressure=0.0, steps=3, sample_step
         solver_options=solver_options(mode, snes_rtol=1e-10, snes_max_it=30, snes_atol=1e-13),
         gamma_reassemble=None,
         outlet_pressure=outlet_pressure,
-        **MODES[mode],
-        jacobian_callback=recorder,
     )
     state = {name: recorder.data["functions"][name].x.array.copy() for name in ("v", "p", "p_S", "u_s")}
     return records, np.loadtxt(newton), state
