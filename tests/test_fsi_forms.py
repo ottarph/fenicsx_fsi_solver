@@ -66,7 +66,7 @@ def setup(request):
     )
     p.interpolate(lambda x: 100.0 * x[0])
 
-    def forms(rho_f=1e3, rho_s=1e4, quadrature_degree=None, **material):
+    def forms(rho_f=1e3, rho_s=1e4, quadrature_degree=None, mass_geometry_weight=0.5, **material):
         measure = dx if quadrature_degree is None else dx(metadata={"quadrature_degree": quadrature_degree})
         values = dict(rho_f=rho_f, nu_f=1e-3, rho_s=rho_s, mu_s=MU_S, lambda_s=LAMBDA_S, dt=DT, theta=THETA)
         constants = {name: dolfinx.fem.Constant(mesh, value) for name, value in values.items()}
@@ -74,7 +74,15 @@ def setup(request):
             material["mooney_rivlin_3"] = {
                 k: dolfinx.fem.Constant(mesh, val) for k, val in material["mooney_rivlin_3"].items()
             }
-        return FSIForms(dv=dv, dp=dp, dx_fluid=measure(FLUID), dx_solid=measure(SOLID), **constants, **material)
+        return FSIForms(
+            dv=dv,
+            dp=dp,
+            dx_fluid=measure(FLUID),
+            dx_solid=measure(SOLID),
+            mass_geometry_weight=mass_geometry_weight,
+            **constants,
+            **material,
+        )
 
     return forms, v, v_old, p, u_f, u_f_old, u_s_old
 
@@ -223,3 +231,23 @@ def test_residual_and_jacobian_match_the_reference_formulation(setup):
         assert (a is None) == (b is None)
         if a is not None:
             np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12 * np.abs(b).max())
+
+
+def test_mass_geometry_weight_sets_the_time_derivative_geometry(setup):
+    """The fluid time derivative is rho_f (a J + (1 - a) J_old) (v - v_old) / dt: a = 1/2 by default (the
+    midpoint), and a = 1 takes J at the new time level."""
+    forms, v, v_old, p, u_f, u_f_old, u_s_old = setup
+    fsi_forms = forms()
+    J, J_old = (ufl.det(ufl.Identity(v.ufl_shape[0]) + ufl.grad(u)) for u in (u_f, u_f_old))
+
+    def expected(J_a):
+        fluid = fsi_forms.rho_f * J_a * ufl.inner((v - v_old) / fsi_forms.dt, fsi_forms.dv) * fsi_forms.dx_fluid
+        solid = fsi_forms.rho_s * ufl.inner((v - v_old) / fsi_forms.dt, fsi_forms.dv) * fsi_forms.dx_solid
+        return assemble_momentum(fluid + solid)
+
+    default = assemble_momentum(fsi_forms.A_T_mass(v, v_old, u_f, u_f_old))
+    np.testing.assert_allclose(default, expected(0.5 * (J + J_old)), rtol=1e-12, atol=1e-9)
+    new = assemble_momentum(forms(mass_geometry_weight=1.0).A_T_mass(v, v_old, u_f, u_f_old))
+    np.testing.assert_allclose(new, expected(J), rtol=1e-12, atol=1e-9)
+    # J differs from J_old on the fixture, so the weight is seen
+    assert not np.allclose(new, default)

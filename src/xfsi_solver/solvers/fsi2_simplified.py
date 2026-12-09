@@ -113,6 +113,7 @@ def solve(
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
     step_callback=None,
+    mass_geometry_weight=0.5,
 ):
     """Solve the FSI2 benchmark with Newton's method on the velocity and pressure only.
 
@@ -277,6 +278,9 @@ def solve(
     its Dirichlet values, the local indices ``interface_u_f`` of the interface dofs of u_f and
     ``interface_v`` of v at the same nodes (unrolled, owned and ghost), and ``theta`` and ``dt``. A callback
     that changes these must restore them: the next step starts from them.
+
+    ``mass_geometry_weight`` a takes the fluid's geometric factor in the time derivative as a J + (1 - a) J_old
+    (``xfsi_solver.fsi.forms.FSIForms``); the default 1/2 is the midpoint.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
@@ -579,6 +583,7 @@ def solve(
         theta=theta,
         solid_material=solid_material,
         mooney_rivlin_3=mooney_rivlin_3_constants,
+        mass_geometry_weight=mass_geometry_weight,
     )
     residual = forms.build_residual(v, v_old, p, u_f, u_f_old, u_s_old)
 

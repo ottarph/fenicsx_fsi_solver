@@ -46,6 +46,13 @@ class FSIForms:
 
     ``dx_fluid`` and ``dx_solid`` are the cell measures of the fluid and solid on the parent mesh. The
     material parameters, ``dt`` and ``theta`` are constants, so changing their values needs no new forms.
+
+    ``mass_geometry_weight`` a sets the fluid's geometric factor in the time derivative,
+    rho_f (a J + (1 - a) J_old) (v - v_old) / dt. The default 1/2, the midpoint J_mid, suits theta near 1/2. The
+    mesh transport is weighted by theta (``A_convection``), and moving the interior mesh nodes with the
+    interface held changes both terms at order 1/dt; with a = theta the two weights match, as they do with
+    a = 1/2 at theta = 1/2, and the 1/dt parts cancel to order dt. With a = 1/2 at theta = 1 (backward Euler)
+    they do not.
     """
 
     dv: ufl.Argument
@@ -61,6 +68,7 @@ class FSIForms:
     theta: dolfinx.fem.Constant
     solid_material: str = "stvk"
     mooney_rivlin_3: dict | None = None
+    mass_geometry_weight: float = 0.5
 
     def __post_init__(self):
         if self.solid_material not in SOLID_MATERIALS:
@@ -86,9 +94,10 @@ class FSIForms:
     def A_T_mass(self, v, v_old, u_f, u_f_old):
         J = _determinant(u_f)
         J_old = _determinant(u_f_old)
-        J_mid = 0.5 * (J + J_old)
+        a = self.mass_geometry_weight
+        J_a = a * J + (1.0 - a) * J_old
 
-        residual = self.rho_f * J_mid * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_fluid
+        residual = self.rho_f * J_a * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_fluid
         residual += self.rho_s * ufl.inner((v - v_old) / self.dt, self.dv) * self.dx_solid
         return residual
 
