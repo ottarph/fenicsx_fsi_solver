@@ -47,6 +47,10 @@ interface velocity v_i whose spectral radius is its contraction factor, split by
 move per unit residual that the exact Jacobian makes for each part and term, and a test of the relabelling
 of the velocity by the interior mesh motion (``Analysis._loop_gain``).
 
+With ``--iteration-spectrum N``, "iteration_spectrum" also gives, for each approximation B, the N eigenvalues of
+largest modulus of B^-1 (J_c - B) on all unknowns (``iteration_spectrum``), not only the interface velocity:
+the eigenvalues of Newton's iteration matrix with B, with the opposite sign, to compare with those of K.
+
 With ``--corner-patches R ...`` (in metres), the loop gain is also given for interface ALE with the
 derivative C kept in the columns of the interior mesh nodes within R of either tip corner of the beam,
 "corner_patch_<R in mm>mm": what it leaves out is the u_f part of C on the nodes farther away. Near a
@@ -215,9 +219,11 @@ class Analysis:
         plot: bool = True,
         pressure_shift: float = 0.0,
         corner_patches: tuple[float, ...] = (),
+        iteration_spectrum: int = 0,
     ):
         self.out_dir = Path(out_dir)
         self.corner_patches = tuple(corner_patches)
+        self.iteration_spectrum = iteration_spectrum
         self.pressure_shift = pressure_shift
         self.shifted = False
         self.condense_solid = condense_solid
@@ -268,6 +274,12 @@ class Analysis:
         result["blocks"] = {name: _block_table(mat, groups) for name, mat in matrices.items()}
         # The linear contraction factor of Newton's method with each approximation, near this state
         result["contraction"] = {name: contraction(matrices["J_c"], matrices[name]) for name in APPROXIMATIONS}
+        if self.iteration_spectrum:
+            # The largest eigenvalues of the iteration on all unknowns, to compare with those of K
+            result["iteration_spectrum"] = {
+                name: iteration_spectrum(matrices["J_c"], matrices[name], self.iteration_spectrum)
+                for name in APPROXIMATIONS
+            }
         # What each approximation leaves out of J_c, by block
         result["left_out"] = {}
         for name in APPROXIMATIONS:
@@ -911,6 +923,73 @@ def contraction(J: PETSc.Mat, J_approx: PETSc.Mat, iterations: int = 60, seed: i
     return float(np.sqrt(norms[-1] * norms[-2]))
 
 
+class _ApproximateInverseTimesMissing:
+    """The shell context of M = J_approx^-1 D, D = J - J_approx, with J_approx solved by MUMPS LU: the
+    matrix whose negative multiplies Newton's error in each iteration with J_approx, e_(k+1) = -M e_k."""
+
+    def __init__(self, J: PETSc.Mat, J_approx: PETSc.Mat):
+        self.D = J.duplicate(copy=True)
+        self.D.axpy(-1.0, J_approx, structure=DIFFERENT)
+        self.ksp = PETSc.KSP().create(J.getComm())
+        self.ksp.setOperators(J_approx)
+        self.ksp.setType("preonly")
+        self.ksp.getPC().setType("lu")
+        self.ksp.getPC().setFactorSolverType("mumps")
+        self.ksp.setUp()
+        self.work = J.createVecs()[1]
+
+    def mult(self, mat, x, y):
+        self.D.mult(x, self.work)
+        self.ksp.solve(self.work, y)
+
+    def multTranspose(self, mat, x, y):
+        self.ksp.solveTranspose(x, self.work)
+        self.D.multTranspose(self.work, y)
+
+    def release(self):
+        # not ``destroy``, which petsc4py calls with the shell matrix when that is destroyed
+        for obj in (self.D, self.ksp, self.work):
+            obj.destroy()
+
+
+def iteration_spectrum(J: PETSc.Mat, J_approx: PETSc.Mat, nev: int, tol: float = 1e-10) -> dict:
+    """The ``nev`` eigenvalues of largest modulus of M = J_approx^-1 (J - J_approx) on all unknowns, by
+    Krylov-Schur (SLEPc) with M applied by MUMPS LU of J_approx, and its spectral norm |M|_2. Newton's
+    error obeys e_(k+1) = -M e_k near the solution, so these are, with the opposite sign, the eigenvalues
+    of its iteration matrix I - J_approx^-1 J, with no assumption on which unknowns the error is in. The
+    norm is that of the raw unknowns, so it depends on their scaling; the eigenvalues do not. Returns the
+    eigenvalues by decreasing modulus as [re, im] with their residuals |M x - lambda x| / |lambda|, and
+    the norm. Collective."""
+    from slepc4py import SLEPc
+
+    context = _ApproximateInverseTimesMissing(J, J_approx)
+    M = PETSc.Mat().createPython(J.getSizes(), context, comm=J.getComm())
+    M.setUp()
+    eps = SLEPc.EPS().create(J.getComm())
+    eps.setOperators(M)
+    eps.setProblemType(SLEPc.EPS.ProblemType.NHEP)
+    eps.setType(SLEPc.EPS.Type.KRYLOVSCHUR)
+    eps.setWhichEigenpairs(SLEPc.EPS.Which.LARGEST_MAGNITUDE)
+    eps.setDimensions(nev=nev)
+    eps.setTolerances(tol=tol, max_it=1000)
+    eps.solve()
+    values, errors = [], []
+    for k in range(eps.getConverged()):
+        values.append(complex(eps.getEigenvalue(k)))
+        errors.append(float(eps.computeError(k, SLEPc.EPS.ErrorType.RELATIVE)))
+    order = np.argsort(-np.abs(values), kind="stable")
+    result = {
+        "eigenvalues": [[values[k].real, values[k].imag] for k in order],
+        "relative_errors": [errors[k] for k in order],
+        "iterations": eps.getIterationNumber(),
+        "norm2": norm2(M),
+    }
+    for obj in (eps, M):
+        obj.destroy()
+    context.release()
+    return result
+
+
 def displacement_extension(nest_view: NestView, J: PETSc.Mat, drop_tol: float = 1e-14) -> tuple[PETSc.IS, PETSc.Mat]:
     """X = A^-1 B, with A = J[E, E] and B = J[E, v], E the displacement dofs (u_s, u_int, u_f): the
     displacement increments as functions of the increment of v through the displacement rows, the solid
@@ -1009,6 +1088,7 @@ def run(args) -> None:
         plot=not args.no_plots,
         pressure_shift=args.pressure_shift,
         corner_patches=args.corner_patches,
+        iteration_spectrum=args.iteration_spectrum,
     )
     # The time of the state after the step, for the plot titles
     analysis.time = args.t0 + args.dt
@@ -1391,6 +1471,13 @@ def main():
     parser.add_argument("--pressure-shift", type=float, default=0.0)
     parser.add_argument(
         "--benchmark", choices=("FSI1", "FSI2", "FSI3"), help="the parameters of this benchmark of Turek and Hron"
+    )
+    parser.add_argument(
+        "--iteration-spectrum",
+        type=int,
+        default=0,
+        metavar="N",
+        help="also compute the N largest eigenvalues of J_approx^-1 (J - J_approx) on all unknowns",
     )
     parser.add_argument(
         "--corner-patches",
