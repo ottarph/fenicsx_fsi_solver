@@ -172,7 +172,12 @@ class DisplacementUpdate:
 
     def description(self) -> str:
         if self.nonlinear:
-            return f"{self._mesh_motion_name}, with the SNES options {self.mesh_motion.solver_options}"
+            reuse = self.mesh_motion.jacobian_every
+            jacobian = "every Newton step" if reuse is None else f"the first solve of every {reuse} time steps"
+            return (
+                f"{self._mesh_motion_name}, with the SNES options {self.mesh_motion.solver_options}, "
+                f"the Jacobian assembled in {jacobian}"
+            )
         default = default_mesh_motion_description(self.mesh_motion_options, self.fields.U_f.dofmap.index_map_bs)
         if default is not None:
             return f"{self._mesh_motion_name}, {default}"

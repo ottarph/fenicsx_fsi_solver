@@ -218,11 +218,11 @@ def test_solver_options_replace_those_of_an_earlier_problem():
 # The stiffened harmonic mesh motion, -div(J^(-alpha) grad u) = 0
 
 
-def _stiffened(solver_options, alpha=1.0, log_path=None, scale=1.0, beta=0.0):
+def _stiffened(solver_options, alpha=1.0, log_path=None, scale=1.0, beta=0.0, jacobian_every=None):
     u, g, bc = _setup()
     g.interpolate(lambda x: scale * _bend(x))
     mesh_motion = stiffened_harmonic_mesh_motion(
-        u, [bc], solver_options=solver_options, alpha=alpha, beta=beta, log_path=log_path
+        u, [bc], solver_options=solver_options, alpha=alpha, beta=beta, log_path=log_path, jacobian_every=jacobian_every
     )
     return u, mesh_motion
 
@@ -319,3 +319,44 @@ def test_stiffened_harmonic_cell_volume_stiffening():
         return MPI.COMM_WORLD.allreduce(J.x.array.min(), op=MPI.MIN)
 
     assert smallest_J(1.0) > smallest_J(0.0)
+
+
+def test_stiffened_harmonic_jacobian_reuse():
+    """With jacobian_every, the Jacobian is assembled only in the first solve of a step that refreshes it, and
+    the later solves are chord steps. The first solve is the Newton step, and a chord step leaves a larger
+    residual than the Newton step from the same point. A Jacobian from rest diverges on this bend, but with
+    one refreshed every step of three solves the iteration reaches the exact solution."""
+    with pytest.raises(ValueError):
+        _stiffened(NONLINEAR_ONE_STEP_OPTIONS, jacobian_every=0)
+
+    u_newton, newton = _stiffened(NONLINEAR_ONE_STEP_OPTIONS)
+    newton.solve()
+    after_one = u_newton.x.array.copy()
+    newton.solve()
+    newton_residual = newton.residual_norm()
+    newton.destroy()
+
+    u, chord = _stiffened(NONLINEAR_ONE_STEP_OPTIONS, jacobian_every=1)
+    chord.start_step(0.0)
+    chord.solve()
+    np.testing.assert_allclose(u.x.array, after_one, rtol=0, atol=1e-14)
+    chord.solve()
+    assert chord.residual_norm() > 2 * newton_residual
+    assert chord.jacobian_assemblies == 1
+
+    residuals = []
+    for step in range(1, 7):
+        chord.start_step(float(step))
+        for _ in range(3):
+            chord.solve()
+        residuals.append(chord.residual_norm())
+    assert chord.jacobian_assemblies == 7
+    assert residuals[-1] < 1e-10
+    chord.destroy()
+
+    u, every_other = _stiffened(NONLINEAR_ONE_STEP_OPTIONS, jacobian_every=2)
+    for step in range(4):
+        every_other.start_step(float(step))
+        every_other.solve()
+    assert every_other.jacobian_assemblies == 2
+    every_other.destroy()

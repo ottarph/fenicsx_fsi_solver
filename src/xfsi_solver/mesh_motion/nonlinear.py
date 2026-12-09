@@ -2,8 +2,8 @@
 #
 # SPDX-License-Identifier: MIT
 
-"""Nonlinear mesh motion, solved by Newton's method with a Jacobian assembled anew in every step, and the
-stiffened harmonic mesh motion."""
+"""Nonlinear mesh motion, solved by Newton's method with a Jacobian assembled anew in every step or reused
+over time steps, and the stiffened harmonic mesh motion."""
 
 from pathlib import Path
 from time import perf_counter as timer
@@ -54,6 +54,12 @@ class NonlinearMeshMotion:
     :meth:`start_step`, the solve within the step (``call``, counting from 0), the Newton iterations, the l2
     norm of the residual before and after the solve, and the wall time of the solve. The residual after is
     assembled after the solve and its timing, only for the log.
+
+    With ``jacobian_every = k``, the Jacobian is assembled and factorized only in the first solve of every k-th
+    step started by :meth:`start_step` (counting from the first), and of the first solve before any step, and
+    the later solves reuse it (a chord method). The matrix is then left unchanged, so PETSc keeps its
+    factorization too. With ``None``, the default, it is assembled in every Newton step of every solve.
+    ``jacobian_assemblies`` counts the assemblies.
     """
 
     def __init__(
@@ -65,7 +71,10 @@ class NonlinearMeshMotion:
         solver_options: dict | None,
         petsc_options_prefix: str,
         log_path: str | Path | None = None,
+        jacobian_every: int | None = None,
     ):
+        if jacobian_every is not None and jacobian_every < 1:
+            raise ValueError(f"jacobian_every must be None or at least 1, not {jacobian_every}")
         self.unknowns = [u]
         self.displacement = u
         if solver_options is None:
@@ -89,6 +98,19 @@ class NonlinearMeshMotion:
         self.log_path = log_path
         self.t = 0.0
         self._call = 0
+        self.jacobian_every = jacobian_every
+        self.jacobian_assemblies = 0
+        self._steps = 0
+        self._assemble_jacobian = True
+        A, P, (assemble, args, kwargs) = self.solver.getJacobian()
+
+        def jacobian(snes, x, J, P_, *_):
+            if self.jacobian_every is None or self._assemble_jacobian:
+                assemble(snes, x, J, P_, *(args or ()), **(kwargs or {}))
+                self.jacobian_assemblies += 1
+                self._assemble_jacobian = False
+
+        self.solver.setJacobian(jacobian, A, P)
         if log_path is not None and self._comm.rank == 0:
             Path(log_path).parent.mkdir(parents=True, exist_ok=True)
             with open(log_path, "w") as f:
@@ -99,9 +121,13 @@ class NonlinearMeshMotion:
         return self._problem.solver
 
     def start_step(self, t: float) -> None:
-        """Label the rows of the log of the next solves with the time ``t``."""
+        """Label the rows of the log of the next solves with the time ``t``, and, with ``jacobian_every``,
+        assemble the Jacobian anew in the next solve if this step is one of every ``jacobian_every``."""
         self.t = t
         self._call = 0
+        if self.jacobian_every is not None and self._steps % self.jacobian_every == 0:
+            self._assemble_jacobian = True
+        self._steps += 1
 
     def residual_norm(self) -> float:
         """The l2 norm of the residual at the current displacement, as SNES evaluates it: with x - g in the
@@ -169,6 +195,7 @@ def stiffened_harmonic_mesh_motion(
     alpha: float = 1.0,
     beta: float = 0.0,
     log_path: str | Path | None = None,
+    jacobian_every: int | None = None,
 ) -> NonlinearMeshMotion:
     """The displacement ``u`` of the mesh it lives on, solving -div((|K| / |K|_max)^(-beta) J^(-alpha) grad(u))
     = 0, with J = det(I + grad(u)), |K| the volume of a cell of the mesh, |K|_max the largest, and the Dirichlet
@@ -179,7 +206,7 @@ def stiffened_harmonic_mesh_motion(
     makes the small cells, which a mesh usually has where the boundary moves most, such as at the corners of
     a structure, stiffer than the large ones, so that the larger cells further away take up more of the
     deformation; it is fixed, computed once on the mesh as it is. With ``alpha = beta = 0`` it is the harmonic
-    mesh motion. ``solver_options``, ``petsc_options_prefix`` and ``log_path`` are those of
+    mesh motion. ``solver_options``, ``petsc_options_prefix``, ``log_path`` and ``jacobian_every`` are those of
     :class:`NonlinearMeshMotion`; ``max_quadrature_degree`` caps the quadrature degree of the form, as
     ``tools.quadrature.cap_quadrature_degree`` does. J^(-alpha) is not polynomial, so UFL's estimate is that
     of J with the power rounded; give a cap to control it.
@@ -194,5 +221,11 @@ def stiffened_harmonic_mesh_motion(
     F = stiffness * ufl.inner(ufl.grad(u), ufl.grad(du)) * ufl.Measure("dx", domain=mesh)
     F = cap_quadrature_degree(F, max_quadrature_degree)
     return NonlinearMeshMotion(
-        F, u, bcs, solver_options=solver_options, petsc_options_prefix=petsc_options_prefix, log_path=log_path
+        F,
+        u,
+        bcs,
+        solver_options=solver_options,
+        petsc_options_prefix=petsc_options_prefix,
+        log_path=log_path,
+        jacobian_every=jacobian_every,
     )
