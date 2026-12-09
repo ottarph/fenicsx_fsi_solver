@@ -295,6 +295,7 @@ def run(args) -> None:
         initial_state_dir=args.initial_state_dir,
         mesh_motion_type=MESH_MOTIONS[args.mesh_motion],
         gamma_reassemble=None,
+        absolute_theta_shift=args.absolute_theta_shift,
         step_callback=analysis,
     )
     if MPI.COMM_WORLD.rank == 0:
@@ -303,6 +304,7 @@ def run(args) -> None:
             "initial_state_dir": args.initial_state_dir,
             "mesh_motion": args.mesh_motion,
             "nev": args.nev,
+            "absolute_theta_shift": args.absolute_theta_shift,
             "ranks": MPI.COMM_WORLD.size,
             **analysis.result,
         }
@@ -316,6 +318,12 @@ def main():
     parser.add_argument("--t0", type=float, required=True, help="the time of the start state")
     parser.add_argument("--dt", type=float, default=0.0025, help="the time step")
     parser.add_argument("--mesh-motion", choices=sorted(MESH_MOTIONS), default="biharmonic_mixed")
+    parser.add_argument(
+        "--absolute-theta-shift",
+        type=float,
+        default=None,
+        help="theta = 0.5 + this (0.5 for backward Euler); by default fsi2_simplified's theta = 0.5 + dt",
+    )
     parser.add_argument("--nev", type=int, default=10, help="the number of eigenvalues of each approximation")
     parser.add_argument(
         "--approximations", nargs="+", choices=APPROXIMATIONS, default=list(APPROXIMATIONS), help="the B to analyse"
