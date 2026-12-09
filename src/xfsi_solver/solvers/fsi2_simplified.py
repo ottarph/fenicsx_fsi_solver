@@ -2,6 +2,7 @@
 #
 # SPDX-License-Identifier: MIT
 
+import types
 import warnings
 from timeit import default_timer as timer
 
@@ -111,6 +112,7 @@ def solve(
     interface_ale_rows=("momentum", "mass"),
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
+    step_callback=None,
 ):
     """Solve the FSI2 benchmark with Newton's method on the velocity and pressure only.
 
@@ -263,6 +265,18 @@ def solve(
     that quadrature degree instead of the degree UFL estimates for them, capped at
     ``max_quadrature_degree``, which makes their derivative an approximation, cheaper to assemble at a low
     degree.
+
+    With ``step_callback``, ``step_callback(state)`` is called after each converged time step, before its
+    output, with a ``types.SimpleNamespace`` of what an analysis of the Newton system at the converged state
+    needs: the time ``t``, the functions ``v``, ``p``, ``u_f`` (on the fluid submesh) and ``v_old``,
+    ``u_f_old`` of the previous step, the spaces ``V``, ``P`` and ``U_f``, the momentum and mass
+    ``residual_blocks`` (with their quadrature degree set), their ``entity_maps``, the Dirichlet conditions
+    ``bcs`` of v, the ``FSIForms`` ``forms``, the measure ``ds_interface_fluid`` of the interface from the
+    fluid side, ``max_quadrature_degree``, ``cell_tags`` and ``facet_tags`` of the parent mesh, the
+    ``mesh_motion`` (a ``xfsi_solver.mesh_motion.MeshMotion`` of u_f), the function ``u_f_bc`` that holds
+    its Dirichlet values, the local indices ``interface_u_f`` of the interface dofs of u_f and
+    ``interface_v`` of v at the same nodes (unrolled, owned and ghost), and ``theta`` and ``dt``. A callback
+    that changes these must restore them: the next step starts from them.
     """
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
@@ -906,6 +920,34 @@ def solve(
         assemblies_per_step.append(jacobian_state["num_assemblies"] - num_assemblies_before)
         linear_iterations_per_step.append(solver.getLinearSolveIterations())
         check_converged(problem, f"t = {t:.4f}", writers=writers, ksp_check=None)
+        if step_callback is not None:
+            step_callback(
+                types.SimpleNamespace(
+                    t=t,
+                    v=v,
+                    p=p,
+                    u_f=u_f,
+                    v_old=v_old,
+                    u_f_old=u_f_old,
+                    V=V,
+                    P=P,
+                    U_f=U_f,
+                    residual_blocks=residual_blocks,
+                    entity_maps=entity_maps,
+                    bcs=bcs,
+                    forms=forms,
+                    ds_interface_fluid=ds_interface_fluid,
+                    max_quadrature_degree=max_quadrature_degree,
+                    cell_tags=cell_tags,
+                    facet_tags=facet_tags,
+                    mesh_motion=mesh_motion,
+                    u_f_bc=u_f_bc_func,
+                    interface_u_f=interface_u_f,
+                    interface_v=interface_v,
+                    theta=theta_val,
+                    dt=dt_val,
+                )
+            )
 
         step += 1
         J_solid, J_fluid = write_output(t, step)
