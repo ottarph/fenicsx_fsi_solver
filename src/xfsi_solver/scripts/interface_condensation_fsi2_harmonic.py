@@ -49,13 +49,19 @@ of the velocity by the interior mesh motion (``Analysis._loop_gain``).
 
 With ``--iteration-spectrum N``, "iteration_spectrum" also gives, for each approximation B, the N eigenvalues of
 largest modulus of B^-1 (J_c - B) on all unknowns (``iteration_spectrum``), not only the interface velocity:
-the eigenvalues of Newton's iteration matrix with B, with the opposite sign, to compare with those of K.
+the eigenvalues of Newton's iteration matrix with B, with the opposite sign, to compare with those of K. With
+``--spectrum-only`` too, only these and the contraction factors are computed, not the condensations or K, whose
+dense parts grow as the number of dofs times that of the interface nodes; the eigenvalues are the same.
 
 With ``--corner-patches R ...`` (in metres), the loop gain is also given for interface ALE with the
 derivative C kept in the columns of the interior mesh nodes within R of either tip corner of the beam,
 "corner_patch_<R in mm>mm": what it leaves out is the u_f part of C on the nodes farther away. Near a
 corner of the beam the exact Jacobian's dependence on the mesh motion is singular, so these test how much
 of interface ALE's loop gain comes from the nodes around the corners.
+
+With ``--theta-weighted-ale``, the solver theta-weights the mesh transport term and the geometric factor of the
+pressure term between the new and the old time level, as fsi2_simplified does (second order in time on a moving
+mesh); without it, it takes both at the new level only (first order).
 
 With ``--benchmark FSI1|FSI2|FSI3``, the solid and fluid parameters and the mean inflow velocity are those
 of that benchmark of Turek and Hron (``FSI_parameters``), for the analysis and the Newton runs alike; without
@@ -220,10 +226,12 @@ class Analysis:
         pressure_shift: float = 0.0,
         corner_patches: tuple[float, ...] = (),
         iteration_spectrum: int = 0,
+        spectrum_only: bool = False,
     ):
         self.out_dir = Path(out_dir)
         self.corner_patches = tuple(corner_patches)
         self.iteration_spectrum = iteration_spectrum
+        self.spectrum_only = spectrum_only
         self.pressure_shift = pressure_shift
         self.shifted = False
         self.condense_solid = condense_solid
@@ -280,6 +288,13 @@ class Analysis:
                 name: iteration_spectrum(matrices["J_c"], matrices[name], self.iteration_spectrum)
                 for name in APPROXIMATIONS
             }
+        if self.spectrum_only:
+            # Without the condensations, whose dense parts grow as the number of dofs times that of the
+            # interface nodes
+            for mat in matrices.values():
+                mat.destroy()
+            self.result = result
+            return
         # What each approximation leaves out of J_c, by block
         result["left_out"] = {}
         for name in APPROXIMATIONS:
@@ -1065,13 +1080,15 @@ def _relative(a: PETSc.Mat, b: PETSc.Mat) -> float:
 
 
 def _benchmark_parameters(args) -> dict:
-    """The solver arguments of ``args.benchmark``, or none for the solver's defaults."""
+    """The solver arguments of ``args.benchmark``, none for the solver's defaults, and
+    ``theta_weighted_ale``."""
+    options = {"theta_weighted_ale": args.theta_weighted_ale}
     if args.benchmark is None:
-        return {}
+        return options
     from xfsi_solver.component_benchmarks.benchmark_parameters import FSI_parameters
 
     parameters = FSI_parameters[args.benchmark]
-    return {name: parameters[name] for name in ("rho_s", "nu_s", "mu_s", "rho_f", "nu_f", "U_bar")}
+    return options | {name: parameters[name] for name in ("rho_s", "nu_s", "mu_s", "rho_f", "nu_f", "U_bar")}
 
 
 def run(args) -> None:
@@ -1089,6 +1106,7 @@ def run(args) -> None:
         pressure_shift=args.pressure_shift,
         corner_patches=args.corner_patches,
         iteration_spectrum=args.iteration_spectrum,
+        spectrum_only=args.spectrum_only,
     )
     # The time of the state after the step, for the plot titles
     analysis.time = args.t0 + args.dt
@@ -1116,6 +1134,7 @@ def run(args) -> None:
             "dt": args.dt,
             "t": args.t0 + args.dt,
             "benchmark": args.benchmark,
+            "theta_weighted_ale": args.theta_weighted_ale,
             "outlet_pressure": args.outlet_pressure,
             "pressure_shift": args.pressure_shift,
             **analysis.result,
@@ -1471,6 +1490,16 @@ def main():
     parser.add_argument("--pressure-shift", type=float, default=0.0)
     parser.add_argument(
         "--benchmark", choices=("FSI1", "FSI2", "FSI3"), help="the parameters of this benchmark of Turek and Hron"
+    )
+    parser.add_argument(
+        "--spectrum-only",
+        action="store_true",
+        help="with --iteration-spectrum, skip the condensations and the loop gain K, for large meshes",
+    )
+    parser.add_argument(
+        "--theta-weighted-ale",
+        action="store_true",
+        help="theta-weight the mesh transport and the pressure geometry, as fsi2_simplified does",
     )
     parser.add_argument(
         "--iteration-spectrum",
