@@ -187,6 +187,7 @@ def solve(
     interface_ale_quadrature_degree=None,
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
+    theta_weighted_ale=False,
 ):
     """Solve the FSI2 benchmark with harmonic mesh motion and restricted displacement test
     functions, with Newton's method on the full Jacobian and MUMPS LU on the whole system.
@@ -355,12 +356,21 @@ def solve(
       interface pressure traction terms of ``xfsi_solver.tools.interface_pressure_traction``,
       dt * (-p) (cof(F(u_interface)) - cof(F(u))) N . dv on the fluid side of the interface, with
       u_interface = u_old + dt * (theta * v + (1 - theta) * v_old), with the weight 1 in place of theta,
-      since the pressure term here takes its geometric factor at the new time level. Their derivative
+      since the pressure term here takes its geometric factor at the new time level (theta with
+      ``theta_weighted_ale``). Their derivative
       with respect to v stays in the (v, v) block, integrated with
       ``interface_pressure_traction_quadrature_degree`` if given. The residual is unchanged.
 
     The two do not go together, since the interface ALE terms already hold the derivative of the
     pressure traction.
+
+    With ``theta_weighted_ale=False``, the default, the mesh transport term and the geometric factor
+    J F^-T of the pressure term are taken at the new time level only, which makes the scheme first order
+    in time on a moving mesh. With ``theta_weighted_ale=True`` both are theta-weighted between the new
+    and the old time level, as in ``xfsi_solver.fsi.forms.FSIForms`` of fsi2_simplified, which makes it
+    second order: the mesh transport -rho_f (theta J grad(v) F^-1 + (1 - theta) J_old grad(v_old)
+    F_old^-1) w, with the mesh velocity w = (u - u_old) / dt of the step in both, and the pressure term
+    -p (theta cof(F) + (1 - theta) cof(F_old)) : grad(dv).
 
     ``snes_atol``, ``snes_rtol``, ``snes_max_it`` and ``snes_stol`` are the stopping tolerances of the
     SNES, with the defaults of fsi2_simplified, and PETSc's for ``snes_stol``, which stops Newton once
@@ -575,6 +585,27 @@ def solve(
 
     # create residual form
 
+    def mesh_transport(u, u_old, v, v_old):
+        """The ALE mesh transport rho_f J grad(v) F^-1 w, w = (u - u_old) / dt, at the new time level, or
+        theta-weighted between the new and the old one with ``theta_weighted_ale``."""
+        w = (u - u_old) / dt
+        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
+        new = rho_f * ufl.det(F) * ufl.inner(ufl.grad(v) * ufl.inv(F) * w, dv) * dx_fluid
+        if not theta_weighted_ale:
+            return new
+        F_old = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_old)
+        old = rho_f * ufl.det(F_old) * ufl.inner(ufl.grad(v_old) * ufl.inv(F_old) * w, dv) * dx_fluid
+        return theta * new + (1.0 - theta) * old
+
+    def pressure_geometry(u, u_old):
+        """The geometric factor J F^-T = cof(F) of the pressure term, at the new time level, or
+        theta-weighted between the new and the old one with ``theta_weighted_ale``."""
+        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
+        if not theta_weighted_ale:
+            return ufl.det(F) * ufl.inv(F).T
+        F_old = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_old)
+        return theta * ufl.det(F) * ufl.inv(F).T + (1.0 - theta) * ufl.det(F_old) * ufl.inv(F_old).T
+
     def A_T(u, u_old, v, v_old):
         F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
         J = ufl.det(F)
@@ -584,7 +615,7 @@ def solve(
 
         residual = rho_f * J_mid * ufl.inner((v - v_old) / dt, dv) * dx_fluid
 
-        residual -= rho_f * J * ufl.inner(ufl.grad(v) * ufl.inv(F) * ((u - u_old) / dt), dv) * dx_fluid
+        residual -= mesh_transport(u, u_old, v, v_old)
 
         residual += rho_s * ufl.inner((v - v_old) / dt, dv) * dx_solid
 
@@ -621,10 +652,7 @@ def solve(
         return residual
 
     def A_P(u, p):
-        F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
-        J = ufl.det(F)
-
-        residual = J * ufl.inner(Fluid.NS_pressure(p) * ufl.inv(F).T, ufl.grad(dv)) * dx_fluid
+        residual = ufl.inner(Fluid.NS_pressure(p) * pressure_geometry(u, u_old), ufl.grad(dv)) * dx_fluid
 
         return residual
 
@@ -667,8 +695,9 @@ def solve(
     # the interface ALE terms are integrated with the quadrature of the residual.
     residual_blocked = [fix_quadrature_degree(form, max_quadrature_degree) for form in residual_blocked]
 
-    # The interface pressure traction terms change only the Jacobian, so they are not in the residual. The
-    # pressure term takes its geometric factor at the new time level, so their weight is 1.
+    # The interface pressure traction terms change only the Jacobian, so they are not in the residual. Their
+    # weight is that of the geometric factor at the new time level in the pressure term.
+    traction_weight = theta if theta_weighted_ale else 1.0
     traction = None
     if interface_pressure_traction_jacobian:
         traction = interface_pressure_traction_form(
@@ -682,7 +711,7 @@ def solve(
             u_old,
             ds_interface_fluid,
             interface_pressure_traction_quadrature_degree,
-            weight=1.0,
+            weight=traction_weight,
         )
     jacobian = jacobian_blocks(residual_blocked, [u, v, p], traction, max_quadrature_degree, momentum_block=1)
 
@@ -883,7 +912,8 @@ def solve(
 
         # The fluid terms of the (v, p) rows that depend on u, as the residual has them: the momentum
         # terms multiplied by dt, and the theta-weighted terms of the new state only, since those of the
-        # old state do not depend on u. Each is one integral of the residual, written as there, so that
+        # old state do not depend on u; the mesh transport whole, since with ``theta_weighted_ale`` its old
+        # part depends on u through the mesh velocity. Each is one integral of the residual, written as there, so that
         # fix_quadrature_degree gives it the degree it has in the residual and their derivatives sum to
         # those of the residual.
         F_u = ufl.Identity(mesh.geometry.dim) + ufl.grad(u)
@@ -891,12 +921,12 @@ def solve(
         J_old = ufl.det(ufl.Identity(mesh.geometry.dim) + ufl.grad(u_old))
         momentum_terms = {
             "fluid inertia": rho_f * (0.5 * (J_u + J_old)) * ufl.inner((v - v_old) / dt, dv) * dx_fluid,
-            "mesh transport": -rho_f * J_u * ufl.inner(ufl.grad(v) * ufl.inv(F_u) * ((u - u_old) / dt), dv) * dx_fluid,
+            "mesh transport": -mesh_transport(u, u_old, v, v_old),
             "fluid convection": theta * rho_f * J_u * ufl.inner(ufl.grad(v) * ufl.inv(F_u) * v, dv) * dx_fluid,
             "fluid viscous": theta
             * ufl.inner(J_u * Fluid.NS_velocity(u, v, nu_f, rho_f) * ufl.inv(F_u).T, ufl.grad(dv))
             * dx_fluid,
-            "pressure": J_u * ufl.inner(Fluid.NS_pressure(p) * ufl.inv(F_u).T, ufl.grad(dv)) * dx_fluid,
+            "pressure": ufl.inner(Fluid.NS_pressure(p) * pressure_geometry(u, u_old), ufl.grad(dv)) * dx_fluid,
         }
         du_trial = ufl.TrialFunction(U)
 
@@ -913,7 +943,8 @@ def solve(
         # interface pressure traction terms give it, in those of v.
         normal = ufl.FacetNormal(mesh)
         pressure_traction = fix_quadrature_degree(
-            dt * ufl.inner(-p * ufl.cofac(F_u) * normal, dv) * ds_interface_fluid, max_quadrature_degree
+            dt * traction_weight * ufl.inner(-p * ufl.cofac(F_u) * normal, dv) * ds_interface_fluid,
+            max_quadrature_degree,
         )
         nest_data["pressure_traction"] = FluidALEDerivative(
             {"pressure traction": layout({(1, 0): ufl.derivative(pressure_traction, u, du_trial)})}, bcs_post
@@ -930,7 +961,7 @@ def solve(
                 u_old,
                 ds_interface_fluid,
                 interface_pressure_traction_quadrature_degree,
-                weight=1.0,
+                weight=traction_weight,
             ),
             max_quadrature_degree,
         )
