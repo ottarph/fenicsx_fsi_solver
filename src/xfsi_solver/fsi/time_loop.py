@@ -207,9 +207,10 @@ def run_time_loop(
         det_F = write_output(t, step)
         stats["step_times"].append(timer() - step_start)
         PETSc.Sys.Print(
-            f"  step time {stats['step_times'][-1]:.2f} s, linear iterations {step_stats['linear_iterations']} in "
+            f"  step time {stats['step_times'][-1]:.3f} s, linear iterations {step_stats['linear_iterations']} in "
             f"{step_stats['iterations']} solves "
-            f"({step_stats['linear_iterations'] / max(step_stats['iterations'], 1):.1f} per solve)"
+            f"({step_stats['linear_iterations'] / max(step_stats['iterations'], 1):.1f} per solve), "
+            f"Jacobians assembled {step_stats['assemblies']}"
         )
         if comm.rank == 0:
             sys.stdout.flush()

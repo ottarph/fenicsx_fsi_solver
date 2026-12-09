@@ -311,7 +311,8 @@ def main():
     mesh_path = "data/meshes/fsi2/mesh_sec.xdmf"
     run_name = "fsi2_simplified"
     dt_val = 0.0025
-    T = 16.0 + 200 * dt_val
+    T = 16.0 + 50 * dt_val
+    T = 13.0
     output_path = f"output/pv/{run_name}.vtkhdf"
     qoi_path = f"output/qoi/{run_name}.txt"
     newton_log_path = f"output/qoi/{run_name}_newton.txt"
@@ -330,12 +331,13 @@ def main():
     # A lighter alternative to interface_ale, for the pressure robustness only; not with interface_ale
     interface_pressure_traction_jacobian = False
     interface_pressure_traction_quadrature_degree = None  # Default None, the estimate, capped
+    predict_displacements = True
     solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS
     # solver_options = DEFAULT_ITERATIVE_SOLVER_OPTIONS
     requires_v_sub_IS = False
-    solver_options = MUMPS_ON_SOLID
+    # solver_options = MUMPS_ON_SOLID
     # solver_options = MUMPS_ON_SOLID | {"ksp_converged_reason_view_cancel": None}
-    requires_v_sub_IS = True
+    # requires_v_sub_IS = True
     initial_state_dir = args.initial_state_dir
     restart = args.restart
     # restart = True
@@ -363,6 +365,7 @@ def main():
         interface_ale_rows=interface_ale_rows,
         interface_pressure_traction_jacobian=interface_pressure_traction_jacobian,
         interface_pressure_traction_quadrature_degree=interface_pressure_traction_quadrature_degree,
+        predict_displacements=predict_displacements,
         solver_options=solver_options,
         requires_v_sub_IS=requires_v_sub_IS,
         restart=restart,
