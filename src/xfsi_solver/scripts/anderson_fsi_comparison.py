@@ -10,7 +10,10 @@ assemblies of each step to ``<out-dir>/<name>.json``, with the residual norms of
 log next to it. ``--benchmark fsi1`` takes the parameters of the FSI1 benchmark (rho_s = 1e3, U_bar = 0.2), as a
 pseudo-transient run from rest; ``fsi2`` those of FSI2. ``--jacobian`` is ``j0`` (the Jacobian with respect to
 (v, p) alone), ``j0t`` (with the interface pressure traction terms) or ``ale`` (with the interface ALE terms on
-the momentum rows), and ``--anderson-m 0``, the default, is plain Newton.
+the momentum rows), and ``--anderson-m 0``, the default, is plain Newton. ``--predict`` is the initial guess of
+each step (``predict_displacements``): ``velocity``, the default, the displacements from dt * v_old; ``none``, the
+previous step as it is; ``acceleration``, v extrapolated with the previous step's acceleration and the
+displacements from it.
 
     mpirun -n 1 python -m xfsi_solver.scripts.anderson_fsi_comparison --benchmark fsi1 --dt 0.16 --T 3.2 \\
         --theta-shift 0.5 --jacobian j0 --anderson-m 2 --out-dir output/anderson
@@ -34,6 +37,7 @@ JACOBIANS = {
     "j0t": {"interface_pressure_traction_jacobian": True},
     "ale": {"interface_ale": True, "interface_ale_quadrature_degree": 2, "interface_ale_rows": ("momentum",)},
 }
+PREDICTIONS = {"velocity": True, "none": False, "acceleration": "acceleration"}
 
 
 def main():
@@ -46,6 +50,7 @@ def main():
     parser.add_argument(
         "--theta-shift", type=float, help="absolute theta shift, 0.5 for backward Euler; by default the solver's"
     )
+    parser.add_argument("--predict", choices=PREDICTIONS, default="velocity", help="initial guess of each step")
     parser.add_argument("--atol", type=float, default=1.0e-10, help="snes_atol")
     parser.add_argument("--max-it", type=int, default=50, help="snes_max_it")
     parser.add_argument("--mesh", default="data/meshes/fsi2/mesh_sec.xdmf")
@@ -54,6 +59,8 @@ def main():
     args = parser.parse_args()
 
     name = f"{args.benchmark}_dt{args.dt:g}_T{args.T:g}_{args.jacobian}_m{args.anderson_m}"
+    if args.predict != "velocity":
+        name += f"_predict-{args.predict}"
     out = Path(args.out_dir)
     solver_options = DEFAULT_DIRECT_SOLVER_OPTIONS | {"snes_atol": args.atol, "snes_max_it": args.max_it}
     result = fsi2_simplified.solve(
@@ -71,6 +78,7 @@ def main():
         skip_dirichlet_lifting=False,
         max_quadrature_degree=5,
         anderson_m=args.anderson_m or None,
+        predict_displacements=PREDICTIONS[args.predict],
         **BENCHMARKS[args.benchmark],
         **JACOBIANS[args.jacobian],
     )
