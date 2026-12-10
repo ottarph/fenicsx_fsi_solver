@@ -47,6 +47,7 @@ import ufl
 from mpi4py import MPI
 from petsc4py import PETSc
 
+from xfsi_solver.mesh_motion.problem import default_mesh_motion_solver_options
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
 from xfsi_solver.scripts.loop_gain_fsi2_simplified import (
     APPROXIMATIONS,
@@ -85,17 +86,19 @@ def loop_gain_matrix(B: PETSc.Mat, D: PETSc.Mat, columns: np.ndarray) -> np.ndar
     return K
 
 
-def extension_state(state, extension):
+def extension_state(state, extension, solver_options=None):
     """A copy of ``state`` whose mesh motion is a new one of type ``extension`` (a function of
     ``xfsi_solver.mesh_motion``), on a new u_f with its own Dirichlet values on the same dofs, the whole fluid
-    boundary, as fsi2_simplified sets them: for applying D with another extension E at the same state."""
+    boundary, as fsi2_simplified sets them: for applying D with another extension E at the same state.
+    ``solver_options`` are those of the mesh motion (None: its defaults)."""
     U_f = state.U_f
     fluid_mesh = U_f.mesh
     fluid_mesh.topology.create_connectivity(fluid_mesh.topology.dim - 1, fluid_mesh.topology.dim)
     facets = dolfinx.mesh.exterior_facet_indices(fluid_mesh.topology)
     dofs = dolfinx.fem.locate_dofs_topological(U_f, fluid_mesh.topology.dim - 1, facets)
     u_f, u_f_bc = dolfinx.fem.Function(U_f), dolfinx.fem.Function(U_f)
-    mesh_motion = extension(u_f, [dolfinx.fem.dirichletbc(u_f_bc, dofs)], petsc_options_prefix="extension_")
+    bcs = [dolfinx.fem.dirichletbc(u_f_bc, dofs)]
+    mesh_motion = extension(u_f, bcs, solver_options=solver_options, petsc_options_prefix="extension_")
     return types.SimpleNamespace(**{**vars(state), "u_f": u_f, "u_f_bc": u_f_bc, "mesh_motion": mesh_motion})
 
 
@@ -156,12 +159,22 @@ class Analysis:
     """The ``step_callback`` of fsi2_simplified: K of each approximation and its norms, after step ``step``."""
 
     def __init__(
-        self, approximations, betas, length, nev, step=1, extension=None, mesh_motion_solves=4, corners=TIP_CORNERS
+        self,
+        approximations,
+        betas,
+        length,
+        nev,
+        step=1,
+        extension=None,
+        mesh_motion_solves=4,
+        corners=TIP_CORNERS,
+        mesh_motion_options=None,
     ):
         self.step = step
         self.extension = extension
         self.mesh_motion_solves = mesh_motion_solves
         self.corners = tuple(tuple(c) for c in corners)
+        self.mesh_motion_options = mesh_motion_options
         self.calls = 0
         self.approximations = tuple(approximations)
         self.betas = tuple(betas)
@@ -182,7 +195,7 @@ class Analysis:
             grams[f"H1_{beta:g}"] = extension_gram(state, columns, beta, self.length, corners=self.corners)
         operators, work = loop_gain_operators(state, self.approximations)
         if self.extension is not None:
-            replaced = extension_state(state, self.extension)
+            replaced = extension_state(state, self.extension, self.mesh_motion_options)
             for _, D in operators.values():
                 D.getPythonContext().state = replaced
         for _, D in operators.values():
@@ -218,8 +231,21 @@ def run(args) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     extension = None if args.extension is None else MESH_MOTIONS[args.extension]
     corners = np.reshape(args.corners, (-1, 2))
+    mesh_motion_options = None
+    if args.mesh_motion_pivot_threshold is not None:
+        mesh_motion_options = default_mesh_motion_solver_options(2) | {
+            "block_mat_mumps_cntl_1": args.mesh_motion_pivot_threshold
+        }
     analysis = Analysis(
-        args.approximations, args.betas, args.length, args.nev, args.step, extension, args.mesh_motion_solves, corners
+        args.approximations,
+        args.betas,
+        args.length,
+        args.nev,
+        args.step,
+        extension,
+        args.mesh_motion_solves,
+        corners,
+        mesh_motion_options,
     )
     solver_options = dict(DEFAULT_DIRECT_SOLVER_OPTIONS)
     if args.linesearch is not None:
@@ -234,6 +260,7 @@ def run(args) -> None:
         newton_log_path=str(out_dir / "newton.txt"),
         initial_state_dir=args.initial_state_dir,
         mesh_motion_type=MESH_MOTIONS[args.mesh_motion],
+        mesh_motion_options=mesh_motion_options,
         gamma_reassemble=None,
         step_callback=analysis,
     )
@@ -244,6 +271,7 @@ def run(args) -> None:
         "length": args.length,
         "step": args.step,
         "mesh_motion_solves": args.mesh_motion_solves,
+        "mesh_motion_pivot_threshold": args.mesh_motion_pivot_threshold,
         "extension": args.extension or args.mesh_motion,
         "linesearch": args.linesearch,
         "betas": list(args.betas),
@@ -263,6 +291,14 @@ def main():
     parser.add_argument("--mesh-motion", choices=sorted(MESH_MOTIONS), default="biharmonic_mixed")
     parser.add_argument("--approximations", nargs="+", choices=APPROXIMATIONS, default=["J_0", "interface_ale"])
     parser.add_argument("--betas", nargs="+", type=float, default=list(BETAS), help="the weights' exponents")
+    parser.add_argument(
+        "--mesh-motion-pivot-threshold",
+        type=float,
+        default=None,
+        help="MUMPS's relative pivot threshold (cntl_1) in the factorization of the mesh motion and of the extension, "
+        "instead of their default 1e-4, with which the mixed biharmonic solve diverges under repeated solves on "
+        "meshes with very small corner cells",
+    )
     parser.add_argument(
         "--corners",
         nargs="+",
