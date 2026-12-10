@@ -25,12 +25,17 @@ one solve with B per interface dof, after one time step from the given state, an
 
 rho(K) <= ||K||_G in every norm, so a norm in which ||K|| stays close to rho(K) and does not grow under mesh
 refinement is a candidate for a uniform bound; a growing rho(K) rules out a uniform bound in every norm.
-Runs on one rank only. Writes ``analysis.json`` and ``loop_gain.npz`` (K of each approximation, and the coordinates
-and indices of the interface dofs) to ``--out-dir``.
+A start state from another mesh motion (the settled states are biharmonic) has its fluid mesh moved to this one's
+in the first step, a mesh velocity of that jump over dt; ``--step`` analyses a later step, and ``--linesearch``
+damps Newton through the jump. ``--extension`` instead keeps the run's state and B and applies D with another
+extension E: Newton's loop gain at that state for an incremental mesh motion of that type. Runs on one rank only.
+Writes ``analysis.json`` and ``loop_gain.npz`` (K of each approximation, and the coordinates and indices of the
+interface dofs) to ``--out-dir``.
 """
 
 import argparse
 import json
+import types
 from pathlib import Path
 
 import dolfinx
@@ -42,6 +47,7 @@ import ufl
 from mpi4py import MPI
 from petsc4py import PETSc
 
+from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
 from xfsi_solver.scripts.loop_gain_fsi2_simplified import (
     APPROXIMATIONS,
     MESH_MOTIONS,
@@ -77,6 +83,20 @@ def loop_gain_matrix(B: PETSc.Mat, D: PETSc.Mat, columns: np.ndarray) -> np.ndar
         obj.destroy()
     context.release()
     return K
+
+
+def extension_state(state, extension):
+    """A copy of ``state`` whose mesh motion is a new one of type ``extension`` (a function of
+    ``xfsi_solver.mesh_motion``), on a new u_f with its own Dirichlet values on the same dofs, the whole fluid
+    boundary, as fsi2_simplified sets them: for applying D with another extension E at the same state."""
+    U_f = state.U_f
+    fluid_mesh = U_f.mesh
+    fluid_mesh.topology.create_connectivity(fluid_mesh.topology.dim - 1, fluid_mesh.topology.dim)
+    facets = dolfinx.mesh.exterior_facet_indices(fluid_mesh.topology)
+    dofs = dolfinx.fem.locate_dofs_topological(U_f, fluid_mesh.topology.dim - 1, facets)
+    u_f, u_f_bc = dolfinx.fem.Function(U_f), dolfinx.fem.Function(U_f)
+    mesh_motion = extension(u_f, [dolfinx.fem.dirichletbc(u_f_bc, dofs)], petsc_options_prefix="extension_")
+    return types.SimpleNamespace(**{**vars(state), "u_f": u_f, "u_f_bc": u_f_bc, "mesh_motion": mesh_motion})
 
 
 def corner_distance(mesh, corners=TIP_CORNERS):
@@ -133,9 +153,12 @@ def operator_norm(K: np.ndarray, G: np.ndarray) -> float:
 
 
 class Analysis:
-    """The ``step_callback`` of fsi2_simplified: K of each approximation and its norms, after the first step."""
+    """The ``step_callback`` of fsi2_simplified: K of each approximation and its norms, after step ``step``."""
 
-    def __init__(self, approximations, betas, length, nev):
+    def __init__(self, approximations, betas, length, nev, step=1, extension=None):
+        self.step = step
+        self.extension = extension
+        self.calls = 0
         self.approximations = tuple(approximations)
         self.betas = tuple(betas)
         self.length = length
@@ -144,7 +167,8 @@ class Analysis:
         self.matrices = {}
 
     def __call__(self, state) -> None:
-        if self.result is not None:
+        self.calls += 1
+        if self.calls != self.step:
             return
         columns = interface_columns(state)
         coordinates = state.V.tabulate_dof_coordinates()[columns // state.V.dofmap.index_map_bs, :2]
@@ -153,6 +177,10 @@ class Analysis:
             grams[f"L2_{beta:g}"] = interface_gram(state, columns, beta, self.length)
             grams[f"H1_{beta:g}"] = extension_gram(state, columns, beta, self.length)
         operators, work = loop_gain_operators(state, self.approximations)
+        if self.extension is not None:
+            replaced = extension_state(state, self.extension)
+            for _, D in operators.values():
+                D.getPythonContext().state = replaced
         self.result = {"t": state.t, "theta": state.theta, "dt": state.dt, "interface_dofs": len(columns)}
         for name, (B, D) in operators.items():
             K = loop_gain_matrix(B, D, columns)
@@ -182,10 +210,15 @@ def run(args) -> None:
         raise RuntimeError("weighted_loop_gain_fsi2_simplified runs on one rank only")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    analysis = Analysis(args.approximations, args.betas, args.length, args.nev)
+    extension = None if args.extension is None else MESH_MOTIONS[args.extension]
+    analysis = Analysis(args.approximations, args.betas, args.length, args.nev, args.step, extension)
+    solver_options = dict(DEFAULT_DIRECT_SOLVER_OPTIONS)
+    if args.linesearch is not None:
+        solver_options.update(snes_linesearch_type=args.linesearch, snes_max_it=50)
     solve(
         mesh_path=args.mesh,
-        T=args.t0 + args.dt,
+        T=args.t0 + args.step * args.dt,
+        solver_options=solver_options,
         dt_val=args.dt,
         output_path=str(out_dir / "run.vtkhdf"),
         qoi_path=str(out_dir / "qoi.txt"),
@@ -200,6 +233,9 @@ def run(args) -> None:
         "initial_state_dir": args.initial_state_dir,
         "mesh_motion": args.mesh_motion,
         "length": args.length,
+        "step": args.step,
+        "extension": args.extension or args.mesh_motion,
+        "linesearch": args.linesearch,
         "betas": list(args.betas),
         "corners": TIP_CORNERS,
         **analysis.result,
@@ -218,6 +254,19 @@ def main():
     parser.add_argument("--approximations", nargs="+", choices=APPROXIMATIONS, default=["J_0", "interface_ale"])
     parser.add_argument("--betas", nargs="+", type=float, default=list(BETAS), help="the weights' exponents")
     parser.add_argument("--length", type=float, default=0.02, help="L, the length scale of the weights (m)")
+    parser.add_argument(
+        "--extension",
+        choices=sorted(MESH_MOTIONS),
+        default=None,
+        help="the extension E in D = J - B, if not the run's mesh motion: K at the same state for another E",
+    )
+    parser.add_argument("--step", type=int, default=1, help="analyse the state after this many steps")
+    parser.add_argument(
+        "--linesearch",
+        choices=("bt", "l2", "basic"),
+        default=None,
+        help="a line search for Newton (default none), for a start state that the step's mesh motion moves far",
+    )
     parser.add_argument("--nev", type=int, default=4, help="eigenvalues of B^-1 D from SLEPc, as a check")
     parser.add_argument("--out-dir", required=True)
     run(parser.parse_args())

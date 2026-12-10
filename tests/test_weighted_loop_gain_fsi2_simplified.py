@@ -77,3 +77,24 @@ def test_weighted_loop_gain(output_dirs):
             assert value >= result["rho"] * (1 - 1e-9), (name, key)
             assert result["norm_of_K2_root"][key] >= result["rho"] * (1 - 1e-9), (name, key)
     assert analysis.matrices["interface_ale"].shape == (analysis.result["interface_dofs"],) * 2
+
+
+def test_extension_of_the_same_type_gives_the_same_loop_gain(output_dirs):
+    # D applied through a new mesh motion of the run's own type, on its own u_f, gives the same K
+    analyses = []
+    for extension in (None, harmonic_mesh_motion):
+        analysis = Analysis(["interface_ale"], betas=(), length=0.02, nev=1, extension=extension)
+        solve(
+            mesh_path=MESH,
+            T=2 * 0.0025,
+            dt_val=0.0025,
+            output_path=str(output_dirs["pv"] / "weighted_loop_gain_extension.vtkhdf"),
+            qoi_path=str(output_dirs["qoi"] / "weighted_loop_gain_extension.txt"),
+            mesh_motion_type=harmonic_mesh_motion,
+            gamma_reassemble=None,
+            step_callback=analysis,
+        )
+        analyses.append(analysis)
+    K_own, K_new = (a.matrices["interface_ale"] for a in analyses)
+    assert np.abs(K_own).max() > 0
+    np.testing.assert_allclose(K_new, K_own, rtol=0, atol=1e-10 * np.abs(K_own).max())
