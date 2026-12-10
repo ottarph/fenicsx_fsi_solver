@@ -172,6 +172,12 @@ def solve(
     from 0.16 to 3e-3, and the time per step by 11% with the default Jacobian reuse and by 27% without
     (32bd021:notes/newton-convergence/report.md). With ``predict_displacements=False``, the mixed biharmonic
     mesh motion and exact solves, the iterates are those of fsi2_biharmonic_mixed.
+    With ``predict_displacements="acceleration"``, the initial guess of v is also extrapolated with the
+    acceleration of the previous step, v = v_old + dt * (v_old - v_older) / dt = 2 v_old - v_older, with the
+    Dirichlet values of the new step, and the displacements follow from it by the kinematic relation, as
+    after a linear solve: u_s = u_s_old + dt * v_old + theta * dt^2 * (v_old - v_older) / dt, second order
+    in dt for theta = 1/2, and the same on the interface for u_f, and its mesh motion. The first step of a
+    run, which has no previous acceleration, is predicted as with ``True``.
 
     The solid is the St. Venant-Kirchhoff material with the Lame parameters ``mu_s`` and ``lambda_s`` (or ``nu_s``)
     by default, ``solid_material="stvk"``. With ``solid_material="mooney_rivlin_3"`` it is the compressible
@@ -293,7 +299,11 @@ def solve(
     ``gamma_reassemble=None`` and ``skip_dirichlet_lifting=False``, since the Newton steps are made by a
     SNES of their own, at its iteration 0, without the hooks of the outer one; not with a fieldsplit.
     """
+    if predict_displacements not in (True, False, "acceleration"):
+        raise ValueError(f'predict_displacements is True, False or "acceleration", not {predict_displacements!r}')
     if anderson_m is not None:
+        if not predict_displacements:
+            raise ValueError("anderson_m sets the displacements from v in every residual, so it predicts them")
         if gamma_reassemble is not None or skip_dirichlet_lifting:
             raise ValueError("anderson_m needs gamma_reassemble=None and skip_dirichlet_lifting=False")
         if (solver_options or {}).get("pc_type") == "fieldsplit":
@@ -420,6 +430,7 @@ def solve(
         dolfinx.fem.Function(U_f, name="u_f"),
     )
     v_old, u_s_old, u_f_old = dolfinx.fem.Function(V), dolfinx.fem.Function(U_s), dolfinx.fem.Function(U_f)
+    v_older = dolfinx.fem.Function(V)  # v of the step before v_old, for predict_displacements="acceleration"
 
     dv, dp = ufl.TestFunctions(W)
 
@@ -915,8 +926,15 @@ def solve(
         if lifting_hooks is not None:
             # The Dirichlet values of v of the new step, in x.
             lifting_hooks["set_dirichlet_values"](snes, x)
+        if predict_displacements == "acceleration" and step > first_step:
+            # v = v_old + dt * (v_old - v_older) / dt, with the Dirichlet values of the step, in v and x
+            v.x.array[:] = 2.0 * v_old.x.array - v_older.x.array
+            for bc in bcs:
+                bc.set(v.x.array)
+            dolfinx.fem.petsc.assign((v, p), x)
         if predict_displacements:
-            # The displacements become u_s_old + dt * v_old, and the same on the interface.
+            # The displacements follow from v by the kinematic relation: u_s_old + dt * v_old while v is
+            # v_old, and the same on the interface.
             update_displacements()
 
     if lifting_hooks is not None or predict_displacements:
@@ -952,6 +970,7 @@ def solve(
         inflow_bc_func.interpolate(InflowFunc(t))
         inflow_bc_func.x.scatter_forward()
 
+        v_older.x.array[:] = v_old.x.array
         v_old.x.array[:] = v.x.array[:]
         u_s_old.x.array[:] = u_s.x.array[:]
         u_f_old.x.array[:] = u_f.x.array[:]
@@ -997,7 +1016,12 @@ def solve(
         reuse_description = "none, reassembled in every Newton iteration"
     else:
         reuse_description = f"reassembled when ||R_l|| > gamma_reassemble * ||R_(l-1)||, with {gamma_reassemble = }"
-    if predict_displacements:
+    if predict_displacements == "acceleration":
+        initial_guess_description = (
+            "v extrapolated with the previous step's acceleration, 2 v_old - v_older, and the displacements\n"
+            "    from it by the kinematic relation (from dt * v_old in the first step)"
+        )
+    elif predict_displacements:
         initial_guess_description = "the previous step, with the displacements predicted from dt * v_old"
     else:
         initial_guess_description = "the previous step"

@@ -794,3 +794,67 @@ def test_fsi2_simplified_anderson_rejects_unsupported_options(output_dirs, kwarg
             anderson_m=2,
             **kwargs,
         )
+
+
+@pytest.mark.parametrize("interface_ale", [False, True], ids=["J_0", "interface_ale"])
+def test_fsi2_simplified_acceleration_prediction_converges_to_the_same_state(output_dirs, interface_ale):
+    # The prediction with the acceleration only changes the initial guess of each Newton solve, of v as well
+    # as of the displacements, so the runs agree within the Newton tolerance; with interface ALE the guess
+    # is written into a nest vector.
+    dt_val = 0.0025
+
+    def run(name, predict_displacements):
+        solve(
+            mesh_path=MESH,
+            T=4 * dt_val,
+            dt_val=dt_val,
+            output_path=str(output_dirs["pv"] / f"{name}.vtkhdf"),
+            qoi_path=str(output_dirs["qoi"] / f"{name}.txt"),
+            newton_log_path=str(output_dirs["qoi"] / f"{name}_newton.txt"),
+            predict_displacements=predict_displacements,
+            solver_options=CONVERGED_SOLVER_OPTIONS,
+            interface_ale=interface_ale,
+        )
+        return np.loadtxt(output_dirs["qoi"] / f"{name}.txt", ndmin=2), read_newton_log(
+            output_dirs["qoi"] / f"{name}_newton.txt"
+        )
+
+    (qoi, log), (qoi_acceleration, log_acceleration) = run("velocity", True), run("acceleration", "acceleration")
+    for column in range(1, qoi.shape[1]):
+        np.testing.assert_allclose(
+            qoi_acceleration[:, column], qoi[:, column], rtol=0, atol=1e-6 * np.abs(qoi[:, column]).max()
+        )
+    # The first step has no previous acceleration, so its initial guess is that of the velocity prediction
+    initial = log["residual"][log["it"] == 0]
+    initial_acceleration = log_acceleration["residual"][log_acceleration["it"] == 0]
+    np.testing.assert_allclose(initial_acceleration[0], initial[0], rtol=1e-12)
+    assert not np.allclose(initial_acceleration[1:], initial[1:], rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        ({"predict_displacements": "quadratic"}, "predict_displacements"),
+        (
+            {
+                "predict_displacements": False,
+                "anderson_m": 2,
+                "gamma_reassemble": None,
+                "skip_dirichlet_lifting": False,
+            },
+            "anderson_m",
+        ),
+    ],
+    ids=["unknown_prediction", "anderson_without_prediction"],
+)
+def test_fsi2_simplified_rejects_invalid_prediction(output_dirs, kwargs, match):
+    # Raised before the mesh is read
+    with pytest.raises(ValueError, match=match):
+        solve(
+            mesh_path="nonexistent.xdmf",
+            T=0.0025,
+            dt_val=0.0025,
+            output_path=str(output_dirs["pv"] / "invalid.vtkhdf"),
+            qoi_path=str(output_dirs["qoi"] / "invalid.txt"),
+            **kwargs,
+        )
