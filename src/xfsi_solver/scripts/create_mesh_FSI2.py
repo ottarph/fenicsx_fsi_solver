@@ -21,6 +21,7 @@ def create_mesh(
     refinements: int = 0,
     tip_refinement: float = 1.0,
     tip_refinement_radius: float = 0.02,
+    tip_chamfer: float = 0.0,
     path: str | None = None,
 ):
     """Generate the FSI2 benchmark mesh (solid flag + ALE fluid domain) and
@@ -62,6 +63,12 @@ def create_mesh(
         filename.
     tip_refinement_radius:
         The distance from the corners within which ``tip_refinement`` refines.
+    tip_chamfer:
+        Cut the two corners of the free end of the solid at 45 degrees, removing a right triangle with legs of this
+        length from each. The end then has four corners, each of 135 degrees in the solid and 225 degrees in the
+        fluid, at (A_x - c, A_y +- h/2) and (A_x, A_y +- (h/2 - c)); the point A stays on the solid's boundary.
+        ``tip_refinement`` then refines at these four corners. With a length other than 0, "_chamfer<length>" is
+        appended to the output filename.
     path:
         Write the mesh here instead of to the path built from the options.
     """
@@ -100,22 +107,34 @@ def create_mesh(
         resolution_close *= coarse_factor
         resolution_ultra_far *= coarse_factor
 
+    if not 0.0 <= tip_chamfer < h / 2:
+        raise ValueError(f"tip_chamfer must be in [0, {h / 2}), not {tip_chamfer}")
+    if tip_chamfer > 0.0:
+        tip_corners = [
+            (flag_right - tip_chamfer, flag_top),
+            (flag_right, flag_top - tip_chamfer),
+            (flag_right, flag_bot + tip_chamfer),
+            (flag_right - tip_chamfer, flag_bot),
+        ]
+    else:
+        tip_corners = [(flag_right, flag_top), (flag_right, flag_bot)]
+
     flag_tl_point = gmsh.model.occ.addPoint(flag_left, flag_top, 0.0)
-    flag_tr_point = gmsh.model.occ.addPoint(flag_right, flag_top, 0.0)
     flag_bl_point = gmsh.model.occ.addPoint(flag_left, flag_bot, 0.0)
-    flag_br_point = gmsh.model.occ.addPoint(flag_right, flag_bot, 0.0)
+    tip_points = [gmsh.model.occ.addPoint(x, y, 0.0) for x, y in tip_corners]
+    flag_tr_point, flag_br_point = tip_points[0], tip_points[-1]
 
     obstacle_left_point = gmsh.model.occ.addPoint(C_x - r, C_y, 0.0)
     obstacle_right_point = gmsh.model.occ.addPoint(C_x + r, C_y, 0.0)
 
     flag_top_curve = gmsh.model.occ.addLine(flag_tl_point, flag_tr_point)
-    flag_right_curve = gmsh.model.occ.addLine(flag_tr_point, flag_br_point)
+    flag_end_curves = [gmsh.model.occ.addLine(a, b) for a, b in zip(tip_points[:-1], tip_points[1:], strict=True)]
     flag_bottom_curve = gmsh.model.occ.addLine(flag_br_point, flag_bl_point)
     flag_left_curve = gmsh.model.occ.addCircleArc(flag_bl_point, obstacle_right_point, flag_tl_point, center=False)
 
     obstacle_left_curve = gmsh.model.occ.addCircleArc(flag_tl_point, obstacle_left_point, flag_bl_point, center=False)
 
-    flag_loop = gmsh.model.occ.addCurveLoop([flag_top_curve, flag_right_curve, flag_bottom_curve, flag_left_curve])
+    flag_loop = gmsh.model.occ.addCurveLoop([flag_top_curve, *flag_end_curves, flag_bottom_curve, flag_left_curve])
     obstacle_loop = gmsh.model.occ.addCurveLoop([flag_left_curve, obstacle_left_curve])
 
     flag = gmsh.model.occ.addPlaneSurface([flag_loop])
@@ -239,10 +258,9 @@ def create_mesh(
         tip_points = [
             point_tag
             for _, point_tag in gmsh.model.getEntities(dim=0)
-            if np.allclose(gmsh.model.getValue(0, point_tag, []), [flag_right, flag_top, 0.0], atol=1e-8)
-            or np.allclose(gmsh.model.getValue(0, point_tag, []), [flag_right, flag_bot, 0.0], atol=1e-8)
+            if any(np.allclose(gmsh.model.getValue(0, point_tag, []), [x, y, 0.0], atol=1e-8) for x, y in tip_corners)
         ]
-        assert len(tip_points) == 2
+        assert len(tip_points) == len(tip_corners)
         tip_distance_field = gmsh.model.mesh.field.add("Distance")
         gmsh.model.mesh.field.setNumbers(tip_distance_field, "PointsList", tip_points)
         tip_size_field = gmsh.model.mesh.field.add("Threshold")
@@ -342,7 +360,7 @@ def create_mesh(
 
     mesh_path = Path(
         path
-        or f"data/meshes/fsi2/mesh{'_quad' if quads else ''}{'_ssq' if semi_structured_quad else ''}{'_fine' if fine else ''}{'_sec' if second_order else ''}{'_coarse' if coarse else ''}{f'_solid{solid_refinement:g}x' if solid_refinement != 1.0 else ''}{f'_ref{refinements}' if refinements else ''}{f'_tip{tip_refinement:g}x' if tip_refinement != 1.0 else ''}.xdmf"
+        or f"data/meshes/fsi2/mesh{'_quad' if quads else ''}{'_ssq' if semi_structured_quad else ''}{'_fine' if fine else ''}{'_sec' if second_order else ''}{'_coarse' if coarse else ''}{f'_solid{solid_refinement:g}x' if solid_refinement != 1.0 else ''}{f'_ref{refinements}' if refinements else ''}{f'_tip{tip_refinement:g}x' if tip_refinement != 1.0 else ''}{f'_chamfer{tip_chamfer:g}' if tip_chamfer else ''}.xdmf"
     )
 
     from dolfinx.io import XDMFFile
