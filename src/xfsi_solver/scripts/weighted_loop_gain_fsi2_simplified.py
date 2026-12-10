@@ -155,9 +155,10 @@ def operator_norm(K: np.ndarray, G: np.ndarray) -> float:
 class Analysis:
     """The ``step_callback`` of fsi2_simplified: K of each approximation and its norms, after step ``step``."""
 
-    def __init__(self, approximations, betas, length, nev, step=1, extension=None):
+    def __init__(self, approximations, betas, length, nev, step=1, extension=None, mesh_motion_solves=4):
         self.step = step
         self.extension = extension
+        self.mesh_motion_solves = mesh_motion_solves
         self.calls = 0
         self.approximations = tuple(approximations)
         self.betas = tuple(betas)
@@ -181,6 +182,8 @@ class Analysis:
             replaced = extension_state(state, self.extension)
             for _, D in operators.values():
                 D.getPythonContext().state = replaced
+        for _, D in operators.values():
+            D.getPythonContext().mesh_motion_solves = self.mesh_motion_solves
         self.result = {"t": state.t, "theta": state.theta, "dt": state.dt, "interface_dofs": len(columns)}
         for name, (B, D) in operators.items():
             K = loop_gain_matrix(B, D, columns)
@@ -211,7 +214,9 @@ def run(args) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     extension = None if args.extension is None else MESH_MOTIONS[args.extension]
-    analysis = Analysis(args.approximations, args.betas, args.length, args.nev, args.step, extension)
+    analysis = Analysis(
+        args.approximations, args.betas, args.length, args.nev, args.step, extension, args.mesh_motion_solves
+    )
     solver_options = dict(DEFAULT_DIRECT_SOLVER_OPTIONS)
     if args.linesearch is not None:
         solver_options.update(snes_linesearch_type=args.linesearch, snes_max_it=50)
@@ -234,6 +239,7 @@ def run(args) -> None:
         "mesh_motion": args.mesh_motion,
         "length": args.length,
         "step": args.step,
+        "mesh_motion_solves": args.mesh_motion_solves,
         "extension": args.extension or args.mesh_motion,
         "linesearch": args.linesearch,
         "betas": list(args.betas),
@@ -261,6 +267,13 @@ def main():
         help="the extension E in D = J - B, if not the run's mesh motion: K at the same state for another E",
     )
     parser.add_argument("--step", type=int, default=1, help="analyse the state after this many steps")
+    parser.add_argument(
+        "--mesh-motion-solves",
+        type=int,
+        default=4,
+        help="the solves of the extension in each product with D (iterative refinement; the mixed biharmonic "
+        "extension's factorization is inexact, and with corner cells of 0.02 mm 4 solves leave 1e-5)",
+    )
     parser.add_argument(
         "--linesearch",
         choices=("bt", "l2", "basic"),
