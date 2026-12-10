@@ -742,3 +742,55 @@ def test_fsi2_simplified_rejects_invalid_interface_pressure_traction_jacobian(ou
             qoi_path=str(output_dirs["qoi"] / "invalid.txt"),
             **kwargs,
         )
+
+
+@pytest.mark.parametrize("interface_ale", [False, True], ids=["J_0", "interface_ale"])
+def test_fsi2_simplified_anderson_converges_to_the_same_state(output_dirs, interface_ale):
+    # Anderson mixing changes the iterates, not the equations, so the converged QoIs are Newton's.
+    dt_val = 0.0025
+    converged = {"snes_atol": 1e-12}
+
+    def run(name, anderson_m):
+        qoi_path = output_dirs["qoi"] / f"{name}.txt"
+        result = solve(
+            mesh_path=MESH,
+            T=3 * dt_val,
+            dt_val=dt_val,
+            output_path=str(output_dirs["pv"] / f"{name}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            solver_options=DEFAULT_DIRECT_SOLVER_OPTIONS | converged,
+            gamma_reassemble=None,
+            skip_dirichlet_lifting=False,
+            interface_ale=interface_ale,
+            anderson_m=anderson_m,
+        )
+        return np.loadtxt(qoi_path, ndmin=2), result
+
+    anderson, anderson_result = run("anderson", 2)
+    newton, _ = run("newton", None)
+    np.testing.assert_allclose(anderson, newton, rtol=1e-6, atol=0)
+    # One Newton step, so one Jacobian assembly, per iteration
+    assert anderson_result["num_assemblies"] == anderson_result["num_newton_iterations"]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"gamma_reassemble": 0.05, "skip_dirichlet_lifting": False},
+        {"gamma_reassemble": None, "skip_dirichlet_lifting": True},
+        {"gamma_reassemble": None, "skip_dirichlet_lifting": False, "solver_options": DEFAULT_ITERATIVE_SOLVER_OPTIONS},
+    ],
+    ids=["jacobian_reuse", "skipped_lifting", "fieldsplit"],
+)
+def test_fsi2_simplified_anderson_rejects_unsupported_options(output_dirs, kwargs):
+    # Raised before the mesh is read
+    with pytest.raises(ValueError, match="anderson_m"):
+        solve(
+            mesh_path="nonexistent.xdmf",
+            T=0.0025,
+            dt_val=0.0025,
+            output_path=str(output_dirs["pv"] / "invalid.vtkhdf"),
+            qoi_path=str(output_dirs["qoi"] / "invalid.txt"),
+            anderson_m=2,
+            **kwargs,
+        )

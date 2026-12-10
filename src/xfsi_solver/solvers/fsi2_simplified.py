@@ -64,6 +64,23 @@ PHYSICAL_MARKERS = {
 }
 
 
+def anderson_options(solver_options, m):
+    """The SNES options of Anderson mixing of depth ``m``, preconditioned on the right by one Newton step
+    whose linear solve is that of ``solver_options``, which also give the stopping tolerances."""
+    newton_step = {"npc_" + key: value for key, value in solver_options.items() if not key.startswith("snes_")}
+    return (
+        solver_options
+        | newton_step
+        | {
+            "snes_type": "anderson",
+            "snes_anderson_m": m,
+            "npc_snes_type": "newtonls",
+            "npc_snes_max_it": 1,
+            "npc_snes_linesearch_type": "basic",
+        }
+    )
+
+
 def solve(
     mesh_path,
     T,
@@ -111,6 +128,7 @@ def solve(
     interface_ale_rows=("momentum", "mass"),
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
+    anderson_m=None,
 ):
     """Solve the FSI2 benchmark with Newton's method on the velocity and pressure only.
 
@@ -263,7 +281,23 @@ def solve(
     that quadrature degree instead of the degree UFL estimates for them, capped at
     ``max_quadrature_degree``, which makes their derivative an approximation, cheaper to assemble at a low
     degree.
+
+    With ``anderson_m``, an integer, the Newton iteration is accelerated by Anderson mixing of depth
+    ``anderson_m``: PETSc's SNESANDERSON with one Newton step as its nonlinear right preconditioner, which
+    solves with the Jacobian set by ``solver_options``, a direct solve, with the same options under the
+    prefix ``npc_``. Each iteration takes one Newton step from the current iterate and replaces the result
+    by the combination of the last ``anderson_m`` + 1 Newton results whose residuals, combined with the same
+    weights, have the smallest norm. The weights sum to one, so the combination keeps the Dirichlet values
+    and the kinematic relation. The combined iterate is formed by SNES, not by a linear solve, so the
+    displacements are set from v in every residual evaluation instead of after each linear solve. Needs
+    ``gamma_reassemble=None`` and ``skip_dirichlet_lifting=False``, since the Newton steps are made by a
+    SNES of their own, at its iteration 0, without the hooks of the outer one; not with a fieldsplit.
     """
+    if anderson_m is not None:
+        if gamma_reassemble is not None or skip_dirichlet_lifting:
+            raise ValueError("anderson_m needs gamma_reassemble=None and skip_dirichlet_lifting=False")
+        if (solver_options or {}).get("pc_type") == "fieldsplit":
+            raise ValueError("anderson_m needs a direct solve, not a fieldsplit")
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
     check_interface_pressure_traction_jacobian(
@@ -600,6 +634,7 @@ def solve(
     # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS
     # also works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
+    snes_options = solver_options if anderson_m is None else anderson_options(solver_options, anderson_m)
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
         (v, p),
@@ -608,13 +643,26 @@ def solve(
         petsc_options_prefix="solver_",
         entity_maps=entity_maps,
         kind="nest" if use_fieldsplit or interface_ale else None,
-        petsc_options=solver_options
+        petsc_options=snes_options
         if snes_converged_reason_on
-        else {key: value for key, value in solver_options.items() if key != "snes_converged_reason"},
+        else {key: value for key, value in snes_options.items() if key != "snes_converged_reason"},
     )
 
     opts = PETSc.Options()
     opts["options_left"] = None
+
+    if anderson_m is not None:
+        # The SNES and the Newton SNES that preconditions it have read their options. dolfinx means to delete
+        # those of petsc_options, which has no effect with petsc4py 3.25, so delete the ones added here by
+        # their full names: left in the database, they would turn the next SNES with this prefix, such as that
+        # of a later solve in the same process, into Anderson's, without the residual that sets the
+        # displacements.
+        npc_ksp = problem.solver.getNPC().getKSP()
+        assert (
+            npc_ksp.getType() == solver_options["ksp_type"] and npc_ksp.getPC().getType() == solver_options["pc_type"]
+        )
+        for key in snes_options.keys() - solver_options.keys():
+            opts.delValue(problem.solver.getOptionsPrefix() + key)
 
     if use_fieldsplit:
         is_v, is_p = problem.A.getNestISs()[0]
@@ -847,6 +895,20 @@ def solve(
         solver.setFunction(lifting_hooks["residual"], problem.b)
         solver.setLineSearchPreCheck(lifting_hooks["set_dirichlet_update"])
 
+    if anderson_m is not None:
+        _, (assemble_residual, residual_args, residual_kargs) = solver.getFunction()
+
+        def residual_with_displacements(snes: PETSc.SNES, x: PETSc.Vec, b: PETSc.Vec) -> None:
+            """Set v and the displacements from the iterate x, then assemble the residual there. Anderson's
+            combined iterates and the Newton steps of its preconditioner do not pass the post-solve hook."""
+            x_v = x.getNestSubVecs()[0] if x.getType() == PETSc.Vec.Type.NEST else x
+            v.x.array[:num_v] = x_v.getArray(readonly=True)[:num_v]
+            v.x.scatter_forward()
+            update_displacements()
+            assemble_residual(snes, x, b, *residual_args, **residual_kargs)
+
+        solver.setFunction(residual_with_displacements, problem.b)
+
     def initial_guess(snes: PETSc.SNES, x: PETSc.Vec) -> None:
         """SNES calls this once per solve, before it evaluates the residual of the initial guess x, when v
         is still v_old."""
@@ -983,6 +1045,7 @@ def solve(
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"
             "    and u_f by the mesh motion, after each linear solve\n"
             f"  Newton test: {newton_test_description}\n"
+            f"  Acceleration: {'none' if anderson_m is None else f'Anderson mixing of depth {anderson_m}'}\n"
             f"  Linear solve: {linear_solve_description}"
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Initial guess: {initial_guess_description}\n"
