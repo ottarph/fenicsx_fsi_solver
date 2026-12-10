@@ -29,7 +29,9 @@ A start state from another mesh motion (the settled states are biharmonic) has i
 in the first step, a mesh velocity of that jump over dt; ``--step`` analyses a later step, and ``--linesearch``
 damps Newton through the jump. ``--extension`` instead keeps the run's state and B and applies D with another
 extension E: Newton's loop gain at that state for an incremental mesh motion of that type. Runs on one rank only.
-Writes ``analysis.json`` and ``loop_gain.npz`` (K of each approximation, and the coordinates and indices of the
+``--corner-patches R ...`` adds, for each radius R, the K of each approximation with a corner patch: C also kept in B
+on the dofs of u_f within R of the corners (:func:`loop_gain_with_patches`). Writes ``analysis.json`` and
+``loop_gain.npz`` (K of each approximation and of its corner patches, and the coordinates and indices of the
 interface dofs) to ``--out-dir``.
 """
 
@@ -61,6 +63,7 @@ from xfsi_solver.solvers.fsi2_simplified import PHYSICAL_MARKERS, solve
 
 TIP_CORNERS = ((0.6, 0.19), (0.6, 0.21))
 BETAS = (-0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.8)
+PATCH_NORMS = ("l2", "H1_-0.2", "H1_0", "H1_0.2")  # the norms of the corner patches' K (each an SVD)
 
 
 def interface_columns(state) -> np.ndarray:
@@ -71,19 +74,74 @@ def interface_columns(state) -> np.ndarray:
 
 def loop_gain_matrix(B: PETSc.Mat, D: PETSc.Mat, columns: np.ndarray) -> np.ndarray:
     """K = P_i B^-1 D R_i, dense, for the interface dofs ``columns`` (serial)."""
-    context = _InverseTimes(B, D)
+    return loop_gain_with_patches(B, D, columns, {})[0]
+
+
+def corner_patch_dofs(D: PETSc.Mat, corners, radius: float) -> np.ndarray:
+    """The dofs of u_f within ``radius`` of one of ``corners`` (in the reference configuration) that D = J - B
+    uses, sorted: all of them, or, if D drops the interface dofs (interface ALE), all but those."""
+    context = D.getPythonContext()
+    state = context.state
+    bs = state.U_f.dofmap.index_map_bs
+    xy = state.U_f.tabulate_dof_coordinates()[:, :2]
+    r = np.min(np.linalg.norm(xy[:, None, :] - np.asarray(corners, dtype=float)[None], axis=2), axis=1)
+    dofs = (bs * np.flatnonzero(r < radius)[:, None] + np.arange(bs)).ravel()
+    if context.drop_interface:
+        dofs = np.setdiff1d(dofs, state.interface_u_f)
+    return np.sort(dofs)
+
+
+def _to_scipy(matrix: PETSc.Mat) -> "scipy.sparse.csr_matrix":
+    indptr, indices, data = matrix.getValuesCSR()
+    return scipy.sparse.csr_matrix((data, indices, indptr), shape=matrix.getSize())
+
+
+def loop_gain_with_patches(B: PETSc.Mat, D: PETSc.Mat, columns: np.ndarray, patches: dict) -> tuple[np.ndarray, dict]:
+    """K = P_i B^-1 D R_i as :func:`loop_gain_matrix`, and for each ``name: dofs`` of ``patches`` the K of the
+    corner patch approximation B_P = B + U S, D_P = D - U S (serial). D = theta dt C (E K x) on the dofs of u_f that
+    B leaves out; the patch keeps C on the u_f dofs ``dofs`` (:func:`corner_patch_dofs`) in B: U = C[:, dofs] and
+    S x = (theta dt E K x)[dofs], which reads only the interface values of v. By the Woodbury identity
+    P_i B_P^-1 = P_i B^-1 - A M^-1 S B^-1 with A = P_i B^-1 U and M = I + S B^-1 U = I + S_i A, S_i the
+    columns of S at ``columns``, so that
+        K_P = (I + A S_i)^-1 (K - A S_i),
+    all of size len(columns): S_i from the extensions that D computes for K's columns, and A from one transposed
+    solve with B per interface dof, for all patches at once."""
+    inverse = _InverseTimes(B, D)
+    context = D.getPythonContext()
     x, y = B.createVecs()
-    K = np.empty((len(columns), len(columns)))
+    n = len(columns)
+    K = np.empty((n, n))
+    rows = np.unique(
+        np.concatenate([np.asarray(d, dtype=np.int64) for d in patches.values()] + [np.empty(0, np.int64)])
+    )
+    W = np.empty((len(rows), n))
     for j, column in enumerate(columns):
         x.zeroEntries()
         x.setValue(int(column), 1.0)
         x.assemble()
-        context.mult(None, x, y)
+        inverse.mult(None, x, y)
         K[:, j] = y.getArray(readonly=True)[columns]
+        W[:, j] = context.w.x.array[rows]
+    patched = {}
+    if patches:
+        C_v, C_p = _to_scipy(context.C_v), _to_scipy(context.C_p)
+        U = {name: scipy.sparse.vstack([C_v[:, dofs], C_p[:, dofs]]).tocsc() for name, dofs in patches.items()}
+        A = {name: np.empty((n, len(dofs))) for name, dofs in patches.items()}
+        for j, column in enumerate(columns):
+            x.zeroEntries()
+            x.setValue(int(column), 1.0)
+            x.assemble()
+            inverse.ksp.solveTranspose(x, y)  # y = B^-T e_j, the row j of P_i B^-1
+            z = y.getArray(readonly=True)
+            for name in patches:
+                A[name][j, :] = U[name].T @ z
+        for name, dofs in patches.items():
+            AS = A[name] @ W[np.searchsorted(rows, dofs)]
+            patched[name] = np.linalg.solve(np.eye(n) + AS, K - AS)
     for obj in (x, y):
         obj.destroy()
-    context.release()
-    return K
+    inverse.release()
+    return K, patched
 
 
 def extension_state(state, extension, solver_options=None):
@@ -169,12 +227,14 @@ class Analysis:
         mesh_motion_solves=4,
         corners=TIP_CORNERS,
         mesh_motion_options=None,
+        corner_patches=(),
     ):
         self.step = step
         self.extension = extension
         self.mesh_motion_solves = mesh_motion_solves
         self.corners = tuple(tuple(c) for c in corners)
         self.mesh_motion_options = mesh_motion_options
+        self.corner_patches = tuple(corner_patches)
         self.calls = 0
         self.approximations = tuple(approximations)
         self.betas = tuple(betas)
@@ -202,7 +262,8 @@ class Analysis:
             D.getPythonContext().mesh_motion_solves = self.mesh_motion_solves
         self.result = {"t": state.t, "theta": state.theta, "dt": state.dt, "interface_dofs": len(columns)}
         for name, (B, D) in operators.items():
-            K = loop_gain_matrix(B, D, columns)
+            patches = {f"{radius:g}": corner_patch_dofs(D, self.corners, radius) for radius in self.corner_patches}
+            K, patched = loop_gain_with_patches(B, D, columns, patches)
             eigenvalues = np.linalg.eigvals(K)
             eigenvalues = eigenvalues[np.argsort(-np.abs(eigenvalues))]
             spectrum = dominant_eigenvalues(B, D, self.nev)
@@ -219,6 +280,23 @@ class Analysis:
                 f"{name}: rho(K) = {abs(eigenvalues[0]):.4e} (SLEPc {self.result[name]['rho_slepc']:.4e}), "
                 + ", ".join(f"{key} {value:.3e}" for key, value in norms.items())
             )
+            self.result[name]["corner_patches"] = {}
+            for radius, K_P in patched.items():
+                values = np.linalg.eigvals(K_P)
+                values = values[np.argsort(-np.abs(values))]
+                keys = [key for key in PATCH_NORMS if key in grams]
+                self.matrices[f"{name}_patch{radius}"] = K_P
+                self.result[name]["corner_patches"][radius] = {
+                    "patch_dofs": len(patches[radius]),
+                    "rho": float(abs(values[0])),
+                    "eigenvalues": [[z.real, z.imag] for z in values[:10]],
+                    "norms": {key: operator_norm(K_P, grams[key]) for key in keys},
+                    "norm_of_K2_root": {key: operator_norm(K_P @ K_P, grams[key]) ** 0.5 for key in keys},
+                }
+                PETSc.Sys.Print(
+                    f"{name} with a corner patch of radius {radius} ({len(patches[radius])} dofs of u_f): "
+                    f"rho(K) = {abs(values[0]):.4e}"
+                )
         release(operators, work)
         self.matrices["columns"] = columns
         self.matrices["coordinates"] = coordinates
@@ -246,6 +324,7 @@ def run(args) -> None:
         args.mesh_motion_solves,
         corners,
         mesh_motion_options,
+        args.corner_patches,
     )
     solver_options = dict(DEFAULT_DIRECT_SOLVER_OPTIONS)
     if args.linesearch is not None:
@@ -276,6 +355,7 @@ def run(args) -> None:
         "linesearch": args.linesearch,
         "betas": list(args.betas),
         "corners": analysis.corners,
+        "corner_patches": list(args.corner_patches),
         **analysis.result,
     }
     (out_dir / "analysis.json").write_text(json.dumps(result, indent=1))
@@ -298,6 +378,14 @@ def main():
         help="MUMPS's relative pivot threshold (cntl_1) in the factorization of the mesh motion and of the extension, "
         "instead of their default 1e-4, with which the mixed biharmonic solve diverges under repeated solves on "
         "meshes with very small corner cells",
+    )
+    parser.add_argument(
+        "--corner-patches",
+        nargs="*",
+        type=float,
+        default=[],
+        help="radii R (m): also K of B with C kept on the dofs of u_f within R of the corners (see "
+        "loop_gain_with_patches)",
     )
     parser.add_argument(
         "--corners",
