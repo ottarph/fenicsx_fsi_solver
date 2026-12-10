@@ -18,7 +18,7 @@ one solve with B per interface dof, after one time step from the given state, an
 - ||K|| = max ||K x||_G / ||x||_G for Gram matrices G of norms on v_i:
   - ``l2``: the Euclidean norm of the nodal values;
   - ``L2_beta``: int_Gamma (r / L)^(2 beta) |v|^2 ds, the interface L2 norm weighted by the distance r to the
-    nearer tip corner (in the reference configuration), L = ``--length``;
+    nearest of ``--corners`` (the tip corners by default; in the reference configuration), L = ``--length``;
   - ``H1_beta``: min over extensions w of v into the whole domain of
     int_Omega (r / L)^(2 beta) |grad w|^2 dx + (1 / L) int_Gamma |v|^2 ds, a weighted H^(1/2)-type trace norm (the
     Schur complement onto v_i of the weighted Dirichlet form).
@@ -119,19 +119,19 @@ def interface_measure(state, degree):
     )(PHYSICAL_MARKERS["solid_fluid_interface"])
 
 
-def interface_gram(state, columns, beta, length, degree=10) -> np.ndarray:
+def interface_gram(state, columns, beta, length, degree=10, corners=TIP_CORNERS) -> np.ndarray:
     """The Gram matrix on ``columns`` of int_Gamma (r / L)^(2 beta) |v|^2 ds / L."""
     u, w = ufl.TrialFunction(state.V), ufl.TestFunction(state.V)
-    weight = (corner_distance(state.V.mesh) / length) ** (2 * beta)
+    weight = (corner_distance(state.V.mesh, corners) / length) ** (2 * beta)
     G = _assemble(weight("+") * ufl.inner(u("+"), w("+")) / length * interface_measure(state, degree))
     return G[columns][:, columns].toarray()
 
 
-def extension_gram(state, columns, beta, length, degree=8) -> np.ndarray:
+def extension_gram(state, columns, beta, length, degree=8, corners=TIP_CORNERS) -> np.ndarray:
     """The Schur complement onto ``columns`` of int_Omega (r / L)^(2 beta) |grad w|^2 dx + int_Gamma |w|^2 ds / L."""
     V = state.V
     u, w = ufl.TrialFunction(V), ufl.TestFunction(V)
-    weight = (corner_distance(V.mesh) / length) ** (2 * beta)
+    weight = (corner_distance(V.mesh, corners) / length) ** (2 * beta)
     dx = ufl.Measure("dx", domain=V.mesh, metadata={"quadrature_degree": degree})
     form = weight * ufl.inner(ufl.grad(u), ufl.grad(w)) * dx
     form += ufl.inner(u("+"), w("+")) / length * interface_measure(state, degree)
@@ -155,10 +155,13 @@ def operator_norm(K: np.ndarray, G: np.ndarray) -> float:
 class Analysis:
     """The ``step_callback`` of fsi2_simplified: K of each approximation and its norms, after step ``step``."""
 
-    def __init__(self, approximations, betas, length, nev, step=1, extension=None, mesh_motion_solves=4):
+    def __init__(
+        self, approximations, betas, length, nev, step=1, extension=None, mesh_motion_solves=4, corners=TIP_CORNERS
+    ):
         self.step = step
         self.extension = extension
         self.mesh_motion_solves = mesh_motion_solves
+        self.corners = tuple(tuple(c) for c in corners)
         self.calls = 0
         self.approximations = tuple(approximations)
         self.betas = tuple(betas)
@@ -175,8 +178,8 @@ class Analysis:
         coordinates = state.V.tabulate_dof_coordinates()[columns // state.V.dofmap.index_map_bs, :2]
         grams = {"l2": np.eye(len(columns))}
         for beta in self.betas:
-            grams[f"L2_{beta:g}"] = interface_gram(state, columns, beta, self.length)
-            grams[f"H1_{beta:g}"] = extension_gram(state, columns, beta, self.length)
+            grams[f"L2_{beta:g}"] = interface_gram(state, columns, beta, self.length, corners=self.corners)
+            grams[f"H1_{beta:g}"] = extension_gram(state, columns, beta, self.length, corners=self.corners)
         operators, work = loop_gain_operators(state, self.approximations)
         if self.extension is not None:
             replaced = extension_state(state, self.extension)
@@ -214,8 +217,9 @@ def run(args) -> None:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     extension = None if args.extension is None else MESH_MOTIONS[args.extension]
+    corners = np.reshape(args.corners, (-1, 2))
     analysis = Analysis(
-        args.approximations, args.betas, args.length, args.nev, args.step, extension, args.mesh_motion_solves
+        args.approximations, args.betas, args.length, args.nev, args.step, extension, args.mesh_motion_solves, corners
     )
     solver_options = dict(DEFAULT_DIRECT_SOLVER_OPTIONS)
     if args.linesearch is not None:
@@ -243,7 +247,7 @@ def run(args) -> None:
         "extension": args.extension or args.mesh_motion,
         "linesearch": args.linesearch,
         "betas": list(args.betas),
-        "corners": TIP_CORNERS,
+        "corners": analysis.corners,
         **analysis.result,
     }
     (out_dir / "analysis.json").write_text(json.dumps(result, indent=1))
@@ -259,6 +263,13 @@ def main():
     parser.add_argument("--mesh-motion", choices=sorted(MESH_MOTIONS), default="biharmonic_mixed")
     parser.add_argument("--approximations", nargs="+", choices=APPROXIMATIONS, default=["J_0", "interface_ale"])
     parser.add_argument("--betas", nargs="+", type=float, default=list(BETAS), help="the weights' exponents")
+    parser.add_argument(
+        "--corners",
+        nargs="+",
+        type=float,
+        default=[c for corner in TIP_CORNERS for c in corner],
+        help="x y x y ...: the corners from which the weights' distance r is measured (default the beam's tip corners)",
+    )
     parser.add_argument("--length", type=float, default=0.02, help="L, the length scale of the weights (m)")
     parser.add_argument(
         "--extension",
