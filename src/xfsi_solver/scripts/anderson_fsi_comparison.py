@@ -10,7 +10,9 @@ assemblies of each step to ``<out-dir>/<name>.json``, with the residual norms of
 log next to it. ``--benchmark fsi1`` takes the parameters of the FSI1 benchmark (rho_s = 1e3, U_bar = 0.2), as a
 pseudo-transient run from rest; ``fsi2`` those of FSI2. ``--jacobian`` is ``j0`` (the Jacobian with respect to
 (v, p) alone), ``j0t`` (with the interface pressure traction terms) or ``ale`` (with the interface ALE terms on
-the momentum rows), and ``--anderson-m 0``, the default, is plain Newton. ``--predict`` is the initial guess of
+the momentum rows), and ``--anderson-m 0``, the default, is plain Newton. ``--mixing`` is what Anderson combines
+(``anderson_mixing``): ``residual``, the default, the residuals at the Newton results, or ``step``, the Newton
+steps from them. ``--predict`` is the initial guess of
 each step (``predict_displacements``): ``velocity``, the default, the displacements from dt * v_old; ``none``, the
 previous step as it is; ``acceleration``, v extrapolated with the previous step's acceleration and the
 displacements from it.
@@ -45,6 +47,9 @@ def main():
     parser.add_argument("--benchmark", choices=BENCHMARKS, default="fsi1")
     parser.add_argument("--jacobian", choices=JACOBIANS, default="j0")
     parser.add_argument("--anderson-m", type=int, default=0, help="depth of the Anderson mixing; 0 is plain Newton")
+    parser.add_argument(
+        "--mixing", choices=fsi2_simplified.ANDERSON_MIXING, default="residual", help="what Anderson combines"
+    )
     parser.add_argument("--dt", type=float, default=0.16)
     parser.add_argument("--T", type=float, default=3.2, help="end time")
     parser.add_argument(
@@ -59,6 +64,8 @@ def main():
     args = parser.parse_args()
 
     name = f"{args.benchmark}_dt{args.dt:g}_T{args.T:g}_{args.jacobian}_m{args.anderson_m}"
+    if args.anderson_m and args.mixing != "residual":
+        name += f"_mix-{args.mixing}"
     if args.predict != "velocity":
         name += f"_predict-{args.predict}"
     out = Path(args.out_dir)
@@ -78,6 +85,7 @@ def main():
         skip_dirichlet_lifting=False,
         max_quadrature_degree=5,
         anderson_m=args.anderson_m or None,
+        anderson_mixing=args.mixing,
         predict_displacements=PREDICTIONS[args.predict],
         **BENCHMARKS[args.benchmark],
         **JACOBIANS[args.jacobian],
