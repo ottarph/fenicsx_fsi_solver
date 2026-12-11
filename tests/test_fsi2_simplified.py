@@ -744,8 +744,9 @@ def test_fsi2_simplified_rejects_invalid_interface_pressure_traction_jacobian(ou
         )
 
 
+@pytest.mark.parametrize("mixing", ["residual", "step"])
 @pytest.mark.parametrize("interface_ale", [False, True], ids=["J_0", "interface_ale"])
-def test_fsi2_simplified_anderson_converges_to_the_same_state(output_dirs, interface_ale):
+def test_fsi2_simplified_anderson_converges_to_the_same_state(output_dirs, interface_ale, mixing):
     # Anderson mixing changes the iterates, not the equations, so the converged QoIs are Newton's.
     dt_val = 0.0025
     converged = {"snes_atol": 1e-12}
@@ -763,14 +764,22 @@ def test_fsi2_simplified_anderson_converges_to_the_same_state(output_dirs, inter
             skip_dirichlet_lifting=False,
             interface_ale=interface_ale,
             anderson_m=anderson_m,
+            anderson_mixing=mixing,
+            newton_log_path=str(output_dirs["qoi"] / f"{name}_newton.txt"),
         )
         return np.loadtxt(qoi_path, ndmin=2), result
 
     anderson, anderson_result = run("anderson", 2)
     newton, _ = run("newton", None)
     np.testing.assert_allclose(anderson, newton, rtol=1e-6, atol=0)
-    # One Newton step, so one Jacobian assembly, per iteration
+    # One Newton step, so one Jacobian assembly, per iteration; with the steps mixed, none at the converged
+    # iterate, where the Newton SNES stops before its Jacobian
     assert anderson_result["num_assemblies"] == anderson_result["num_newton_iterations"]
+    # The Newton log holds the residual at each iterate, which falls below snes_atol at the last one
+    log = read_newton_log(output_dirs["qoi"] / "anderson_newton.txt")
+    last = np.r_[log["it"][1:] == 0, True]
+    assert np.all(log["residual"][last] < converged["snes_atol"])
+    assert np.all(log["residual"][~last] >= converged["snes_atol"])
 
 
 @pytest.mark.parametrize(
@@ -779,8 +788,16 @@ def test_fsi2_simplified_anderson_converges_to_the_same_state(output_dirs, inter
         {"gamma_reassemble": 0.05, "skip_dirichlet_lifting": False},
         {"gamma_reassemble": None, "skip_dirichlet_lifting": True},
         {"gamma_reassemble": None, "skip_dirichlet_lifting": False, "solver_options": DEFAULT_ITERATIVE_SOLVER_OPTIONS},
+        {"gamma_reassemble": None, "skip_dirichlet_lifting": False, "anderson_mixing": "newton"},
+        {
+            "gamma_reassemble": None,
+            "skip_dirichlet_lifting": False,
+            "anderson_mixing": "step",
+            "snes_atol_momentum": 1e-8,
+            "snes_atol_mass": 1e-8,
+        },
     ],
-    ids=["jacobian_reuse", "skipped_lifting", "fieldsplit"],
+    ids=["jacobian_reuse", "skipped_lifting", "fieldsplit", "unknown_mixing", "step_mixing_block_test"],
 )
 def test_fsi2_simplified_anderson_rejects_unsupported_options(output_dirs, kwargs):
     # Raised before the mesh is read

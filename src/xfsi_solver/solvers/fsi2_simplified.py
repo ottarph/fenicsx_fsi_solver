@@ -64,11 +64,23 @@ PHYSICAL_MARKERS = {
 }
 
 
-def anderson_options(solver_options, m):
-    """The SNES options of Anderson mixing of depth ``m``, preconditioned on the right by one Newton step
-    whose linear solve is that of ``solver_options``, which also give the stopping tolerances."""
+ANDERSON_MIXING = ("residual", "step")
+
+
+def anderson_options(solver_options, m, mixing="residual"):
+    """The SNES options of Anderson mixing of depth ``m``, with one Newton step, whose linear solve is that of
+    ``solver_options``, as its nonlinear preconditioner. ``solver_options`` also give the stopping tolerances.
+
+    With ``mixing="residual"``, the Newton step preconditions on the right, and the results of the Newton steps
+    are combined to make the residuals at them small. With ``mixing="step"``, it preconditions on the left: the
+    function of the SNES is then the Newton step x - N(x) itself, so the Newton results are combined to make the
+    Newton steps from them small. The Newton SNES then computes the residual only before its step, not after
+    it, so one residual is computed per iteration; the outer SNES needs ``NewtonStepMixingConvergence`` to test
+    it."""
+    if mixing not in ANDERSON_MIXING:
+        raise ValueError(f"anderson_mixing is one of {ANDERSON_MIXING}, not {mixing!r}")
     newton_step = {"npc_" + key: value for key, value in solver_options.items() if not key.startswith("snes_")}
-    return (
+    options = (
         solver_options
         | newton_step
         | {
@@ -79,6 +91,71 @@ def anderson_options(solver_options, m):
             "npc_snes_linesearch_type": "basic",
         }
     )
+    if mixing == "step":
+        options |= {
+            "snes_npc_side": "left",
+            "npc_snes_norm_schedule": "initialonly",
+            "npc_snes_linesearch_norms": False,
+        }
+    return options
+
+
+class NewtonStepMixingConvergence:
+    """The convergence test of Anderson mixing of Newton steps, where the function of the SNES is the Newton
+    step, not the residual: it tests the residual at the iterate, which the Newton SNES that preconditions it
+    computes before its step, with PETSc's default test on the tolerances of the SNES. Sets itself on ``snes``,
+    and keeps a copy of that residual, ``residual``, for a monitor of the SNES."""
+
+    def __init__(self, snes: PETSc.SNES):
+        self.npc = snes.getNPC()
+        self.atol = snes.getTolerances()[1]
+        self.residual = snes.getFunction()[0].duplicate()
+        self.norm = np.nan
+        self.initial_norm = np.nan
+        self.npc.setMonitor(self._record)
+        snes.setConvergenceTest(self)
+
+    def _record(self, npc: PETSc.SNES, it: int, fnorm: float) -> None:
+        """Monitor of the Newton SNES, which calls it at iteration 0 after its residual and its convergence test,
+        before its Jacobian. Its test is skipped as that of a preconditioner, so a residual below snes_atol
+        stops it here, with the zero step, instead of after a Jacobian and a linear solve that are not needed."""
+        if it == 0:
+            self.norm = fnorm
+            npc.getFunction()[0].copy(self.residual)
+            if fnorm < self.atol:
+                npc.setConvergedReason(PETSc.SNES.ConvergedReason.CONVERGED_FNORM_ABS)
+
+    def __call__(self, snes: PETSc.SNES, it: int, norms) -> int:
+        rtol, atol, _, max_it = snes.getTolerances()
+        fnorm = self.norm
+        if it == 0:
+            self.initial_norm = fnorm
+        reason = PETSc.SNES.ConvergedReason
+        if not np.isfinite(fnorm):
+            return reason.DIVERGED_FNORM_NAN
+        if fnorm < atol:
+            return reason.CONVERGED_FNORM_ABS
+        if it > 0 and fnorm <= rtol * self.initial_norm:
+            return reason.CONVERGED_FNORM_RELATIVE
+        divtol = snes.getDivergenceTolerance()
+        if it > 0 and divtol > 0 and fnorm > divtol * self.initial_norm:
+            return reason.DIVERGED_DTOL
+        if it >= max_it:
+            return reason.DIVERGED_MAX_IT
+        return reason.CONVERGED_ITERATING
+
+    def monitor_view(self, snes: PETSc.SNES):
+        """A stand-in for ``snes`` for a monitor such as NewtonLog: its function is the residual at the iterate."""
+        residual = self.residual
+
+        class View:
+            def __getattr__(self, name):
+                return getattr(snes, name)
+
+            def getFunction(self):
+                return (residual, *snes.getFunction()[1:])
+
+        return View()
 
 
 def solve(
@@ -129,6 +206,7 @@ def solve(
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
     anderson_m=None,
+    anderson_mixing="residual",
 ):
     """Solve the FSI2 benchmark with Newton's method on the velocity and pressure only.
 
@@ -298,6 +376,12 @@ def solve(
     displacements are set from v in every residual evaluation instead of after each linear solve. Needs
     ``gamma_reassemble=None`` and ``skip_dirichlet_lifting=False``, since the Newton steps are made by a
     SNES of their own, at its iteration 0, without the hooks of the outer one; not with a fieldsplit.
+    With ``anderson_mixing="step"``, the Newton results are instead combined to make the Newton steps from them
+    small (the Newton step preconditions on the left; see ``anderson_options``), which needs no residual at the
+    combined iterate: one residual, one Jacobian and one linear solve per iteration, as Newton. The SNES's own
+    function is then the Newton step, so ``NewtonStepMixingConvergence`` tests the residual at the iterate, with
+    PETSc's test on ``snes_atol`` and ``snes_rtol``, and the Newton log holds that residual. Not with
+    ``snes_atol_momentum`` and ``snes_atol_mass``.
     """
     if predict_displacements not in (True, False, "acceleration"):
         raise ValueError(f'predict_displacements is True, False or "acceleration", not {predict_displacements!r}')
@@ -308,6 +392,12 @@ def solve(
             raise ValueError("anderson_m needs gamma_reassemble=None and skip_dirichlet_lifting=False")
         if (solver_options or {}).get("pc_type") == "fieldsplit":
             raise ValueError("anderson_m needs a direct solve, not a fieldsplit")
+        if anderson_mixing not in ANDERSON_MIXING:
+            raise ValueError(f"anderson_mixing is one of {ANDERSON_MIXING}, not {anderson_mixing!r}")
+        if anderson_mixing == "step" and (snes_atol_momentum is not None or snes_atol_mass is not None):
+            raise ValueError(
+                'anderson_mixing="step" tests the whole residual, not snes_atol_momentum and snes_atol_mass'
+            )
     check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir, snapshot_dir, snapshot_times)
     check_interface_ale_rows(interface_ale_rows)
     check_interface_pressure_traction_jacobian(
@@ -645,7 +735,9 @@ def solve(
     # matrix holds as separate matrices, and interface_ale adds to its (v, v) and (p, v) blocks. MUMPS
     # also works on nest matrices.
     use_fieldsplit = solver_options.get("pc_type") == "fieldsplit"
-    snes_options = solver_options if anderson_m is None else anderson_options(solver_options, anderson_m)
+    snes_options = (
+        solver_options if anderson_m is None else anderson_options(solver_options, anderson_m, anderson_mixing)
+    )
     problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocks,
         (v, p),
@@ -919,6 +1011,8 @@ def solve(
             assemble_residual(snes, x, b, *residual_args, **residual_kargs)
 
         solver.setFunction(residual_with_displacements, problem.b)
+        if anderson_mixing == "step":
+            step_convergence = NewtonStepMixingConvergence(solver)
 
     def initial_guess(snes: PETSc.SNES, x: PETSc.Vec) -> None:
         """SNES calls this once per solve, before it evaluates the residual of the initial guess x, when v
@@ -944,7 +1038,10 @@ def solve(
     init_qoi_file(qoi_path, comm, restart, t, dt_val, header=DET_F_QOI_HEADER)
     if newton_log_path is not None:
         newton_log = NewtonLog(newton_log_path, field_blocks(problem, ["v", "p"]), comm, restart, t, dt_val)
-        solver.setMonitor(newton_log)
+        if anderson_m is not None and anderson_mixing == "step":
+            solver.setMonitor(lambda snes, it, fnorm: newton_log(step_convergence.monitor_view(snes), it, fnorm))
+        else:
+            solver.setMonitor(newton_log)
     block_convergence = momentum_mass_convergence(problem, ["v", "p"], snes_atol_momentum, snes_atol_mass, comm)
 
     if not restart:
@@ -1047,10 +1144,21 @@ def solve(
     traction_description = interface_pressure_traction_description(
         interface_pressure_traction_jacobian, interface_pressure_traction_quadrature_degree
     )
+    if anderson_m is None:
+        acceleration_description = "none"
+    elif anderson_mixing == "step":
+        acceleration_description = f"Anderson mixing of depth {anderson_m} of the Newton steps (left preconditioned)"
+    else:
+        acceleration_description = f"Anderson mixing of depth {anderson_m} of the residuals (right preconditioned)"
     newton_test_description = (
         block_convergence.description()
         if block_convergence is not None
         else "PETSc's, ||R|| <= snes_atol or snes_rtol ||R_0||"
+        + (
+            ", on R at the iterate, from the Newton step"
+            if anderson_m is not None and anderson_mixing == "step"
+            else ""
+        )
     )
     if comm.rank == 0:
         print(f"\n{comm.size = }")
@@ -1069,7 +1177,7 @@ def solve(
             "  Newton system: (v, p) only; u_s and the interface values of u_f set from v node by node,\n"
             "    and u_f by the mesh motion, after each linear solve\n"
             f"  Newton test: {newton_test_description}\n"
-            f"  Acceleration: {'none' if anderson_m is None else f'Anderson mixing of depth {anderson_m}'}\n"
+            f"  Acceleration: {acceleration_description}\n"
             f"  Linear solve: {linear_solve_description}"
             f"  Mesh motion: {mesh_motion_description}\n"
             f"  Initial guess: {initial_guess_description}\n"
