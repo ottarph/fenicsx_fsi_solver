@@ -68,7 +68,8 @@ class InterfaceALE:
             with respect to ``u_f``.
         interface_marker: the facet tag of the interface.
         entity_maps: the entity maps of the residual forms.
-        bcs: the Dirichlet conditions on V, each on whole nodes (all components).
+        bcs: the Dirichlet conditions on V, each on whole nodes (all components) at the interface nodes; elsewhere
+            a condition may hold on some components only, such as a slip wall.
         theta, dt: the time stepping parameters.
         quadrature_degree: if given, C is integrated with this quadrature degree instead of that of the
             residual, which makes it an approximation of the derivative, cheaper to assemble.
@@ -155,9 +156,13 @@ class InterfaceALE:
         for bc in bcs:
             free[bc.dof_indices()[0]] = False
         free = free.reshape(-1, block_size)
+        # Only the columns of the interface nodes are kept, so only there must a condition hold on whole nodes.
         # Checked on all ranks together, so that either all of them raise or none does.
-        if comm.allreduce(bool(np.any(free.any(axis=1) != free.all(axis=1))), op=MPI.LOR):
-            raise ValueError("The interface ALE terms need Dirichlet conditions on v that hold on whole nodes")
+        partial = on_interface & (free.any(axis=1) != free.all(axis=1))
+        if comm.allreduce(bool(np.any(partial)), op=MPI.LOR):
+            raise ValueError(
+                "The interface ALE terms need Dirichlet conditions on v that hold on whole interface nodes"
+            )
         dropped = np.flatnonzero(~(on_interface & free.all(axis=1))).astype(np.int32)
         self._bcs = [
             dolfinx.fem.dirichletbc(np.zeros(block_size, dtype=PETSc.ScalarType), dropped, trial_space),
