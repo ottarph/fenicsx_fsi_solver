@@ -1,0 +1,69 @@
+import dolfinx
+import numpy as np
+import pytest
+
+from xfsi_solver.benchmarks import wall_flap
+from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
+from xfsi_solver.scripts.create_mesh_wall_flap import create_mesh
+from xfsi_solver.solvers.wall_flap_simplified import solve
+from xfsi_solver.tools.qoi import DET_F_QOI_HEADER, find_point_dof
+
+NUM_COLUMNS = len(DET_F_QOI_HEADER.split("\t"))
+
+
+@pytest.fixture(scope="module")
+def coarse_mesh(tmp_path_factory):
+    """The coarse mesh, 44 x 2 cells in the tail, made here so that the tests do not depend on data/."""
+    return create_mesh(coarse=True, path=tmp_path_factory.mktemp("mesh") / "mesh_quad_coarse.xdmf")
+
+
+def test_mesh_has_quads_and_the_markers(coarse_mesh):
+    domain = wall_flap.read_domain(coarse_mesh)
+    assert domain.mesh.topology.cell_type == dolfinx.mesh.CellType.quadrilateral
+    comm = domain.mesh.comm
+    num_solid = comm.allreduce(len(domain.cell_tags.find(wall_flap.PHYSICAL_MARKERS["solid"])))
+    assert num_solid == 44 * 2
+    x = domain.mesh.geometry.x
+    for name, check in {
+        "inflow": lambda p: np.isclose(p[:, 0], -5.5),
+        "outflow": lambda p: np.isclose(p[:, 0], 12.0),
+        "slip_wall": lambda p: np.isclose(np.abs(p[:, 1]), 6.0),
+        "solid_obstacle_interface": lambda p: np.isclose(p[:, 0], 0.0),
+    }.items():
+        facets = domain.facet_tags.find(wall_flap.PHYSICAL_MARKERS[name])
+        assert comm.allreduce(len(facets)) > 0
+        vertices = dolfinx.mesh.entities_to_geometry(domain.mesh, domain.mesh.topology.dim - 1, facets)
+        assert np.all(check(x[vertices.ravel()]))
+    # The tip point of the displacement QoI is a node of the solid
+    V_s = dolfinx.fem.functionspace(domain.solid.mesh, ("Lagrange", 2, (2,)))
+    find_point_dof(V_s, wall_flap.TIP_POINT)
+
+
+def test_uniform_inflow_ramp():
+    x = np.zeros((3, 2))
+    inflow = wall_flap.UniformInflow(51.3, t_ramp=0.1)
+    inflow.t = 0.05
+    np.testing.assert_allclose(inflow(x)[0], 0.5 * 51.3)
+    inflow.t = 0.2
+    np.testing.assert_allclose(inflow(x), [[51.3, 51.3], [0.0, 0.0]])
+
+
+def test_wall_flap_simplified_solve(coarse_mesh, output_dirs):
+    """A few steps with the interface ALE terms, which accept the slip walls' condition on v_y alone."""
+    dt_val = 0.001
+    qoi_path = output_dirs["qoi"] / "wall_flap.txt"
+    solve(
+        mesh_path=coarse_mesh,
+        T=5 * dt_val,
+        dt_val=dt_val,
+        output_path=str(output_dirs["pv"] / "wall_flap.vtkhdf"),
+        qoi_path=str(qoi_path),
+        solver_options=DEFAULT_DIRECT_SOLVER_OPTIONS | {"snes_atol": 1.0e-10},
+        interface_ale=True,
+    )
+    rows = np.loadtxt(qoi_path, ndmin=2)
+    assert rows.shape == (6, NUM_COLUMNS)
+    # The inflow is ramped up, so the drag on the head and the tail grows, and the tail moves.
+    assert np.all(np.diff(rows[:, 1]) > 0.0)
+    assert np.all(np.abs(rows[1:, 3]) > 0.0)
+    np.testing.assert_allclose(rows[:, 5:9], 1.0, atol=1e-4)
