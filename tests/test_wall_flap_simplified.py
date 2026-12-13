@@ -92,3 +92,32 @@ def test_full_newton_solves_the_same_problem(coarse_mesh, tmp_path):
         rows[mode] = np.loadtxt(qoi_path, ndmin=2)
     np.testing.assert_allclose(rows["full"], rows["interface_ale"], rtol=1e-6, atol=1e-12)
     np.testing.assert_allclose(rows["J_0"], rows["interface_ale"], rtol=1e-6, atol=1e-12)
+
+
+def test_partitioned_split_converges_to_the_monolithic_solution(coarse_mesh, tmp_path):
+    """Iterated to the Newton tolerance, the partitioned (fieldsplit) sweeps reach the monolithic solution, in
+    more iterations than LU of J_0; one sweep per step (loosely coupled) does not, but stays close."""
+    from xfsi_solver.scripts.wall_flap_full_newton import run_mode
+
+    rows, iterations = {}, {}
+    for mode in ("J_0", "partitioned_multiplicative", "partitioned_additive", "partitioned_loose"):
+        qoi_path = tmp_path / f"{mode}.txt"
+        stats = run_mode(
+            mode,
+            snes_rtol=1e-10,
+            snes_atol=1e-13,
+            snes_max_it=100,
+            mesh_path=coarse_mesh,
+            T=3 * 0.001,
+            dt_val=0.001,
+            output_path=str(tmp_path / f"{mode}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            snes_converged_reason_on=False,
+        )
+        rows[mode] = np.loadtxt(qoi_path, ndmin=2)
+        iterations[mode] = stats["num_newton_iterations"]
+    for mode in ("partitioned_multiplicative", "partitioned_additive"):
+        np.testing.assert_allclose(rows[mode], rows["J_0"], rtol=1e-6, atol=1e-8)
+    assert iterations["J_0"] < iterations["partitioned_multiplicative"] < iterations["partitioned_additive"]
+    assert iterations["partitioned_loose"] == 3
+    np.testing.assert_allclose(rows["partitioned_loose"][:, 1], rows["J_0"][:, 1], rtol=1e-3)

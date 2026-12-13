@@ -18,6 +18,15 @@ differs only in the Jacobian (``MODES``):
 - ``interface_ale_full``: J_0 + theta dt C K on the momentum and mass rows with the quadrature of the residual,
   the preconditioner matrix of ``full``.
 - ``J_0``: the derivative with the displacements held fixed.
+- ``partitioned_multiplicative``, ``partitioned_additive``: J_0, solved not by LU but by one sweep of a fieldsplit
+  into the fluid unknowns (v on the fluid nodes off the interface, and p) and the solid ones (v on the solid nodes,
+  with the interface), each by MUMPS LU, with ``ksp_type`` preonly (:func:`set_partitioned_split`). Each Newton
+  iteration is then one iteration of a partitioned scheme on the linearized problem: multiplicative, the fluid
+  with the interface velocity held, then the solid with the fluid's residual, as Dirichlet-Neumann (block
+  Gauss-Seidel); additive, both from the same iterate (block Jacobi). Iterated to the Newton tolerance, it is a
+  strongly coupled partitioned scheme.
+- ``partitioned_loose``: one multiplicative sweep per time step and no more (SNES ``ksponly``), from the
+  predicted displacements: a loosely coupled, staggered scheme, which does not solve the monolithic problem.
 
 The Jacobian is assembled at every Newton iteration in every mode (``gamma_reassemble=None``), so the iterations
 compare the Jacobians and not their reuse, and Newton runs to ``snes_rtol`` of the residual of each step's initial
@@ -33,7 +42,10 @@ import argparse
 import json
 from pathlib import Path
 
+import dolfinx
+import numpy as np
 from mpi4py import MPI
+from petsc4py import PETSc
 
 from xfsi_solver.fsi.time_loop import run_time_loop
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
@@ -47,7 +59,58 @@ MODES = {
     "interface_ale": {"interface_ale": True, "interface_ale_quadrature_degree": 2, "interface_ale_rows": ("momentum",)},
     "interface_ale_full": {"interface_ale": True},
     "full": {"interface_ale": True},
+    "partitioned_multiplicative": {},
+    "partitioned_additive": {},
+    "partitioned_loose": {},
 }
+PARTITIONED = {
+    "partitioned_multiplicative": PETSc.PC.CompositeType.MULTIPLICATIVE,
+    "partitioned_loose": PETSc.PC.CompositeType.MULTIPLICATIVE,
+    "partitioned_additive": PETSc.PC.CompositeType.ADDITIVE,
+}
+# MUMPS LU on each block of the partitioned split, as on the whole system in the other modes
+BLOCK_OPTIONS = {
+    key: DEFAULT_DIRECT_SOLVER_OPTIONS[key] for key in ("ksp_type", "pc_type", "pc_factor_mat_solver_type")
+}
+BLOCK_OPTIONS["mat_mumps_cntl_1"] = DEFAULT_DIRECT_SOLVER_OPTIONS["mat_mumps_cntl_1"]
+
+
+def set_partitioned_split(newton, composite_type) -> None:
+    """Solve the Newton system of ``newton``, a monolithic (v, p) Jacobian, by one sweep of a fieldsplit into the
+    fluid unknowns ("fluid": v on the nodes of the fluid cells off the interface, and p) and the solid ones ("solid":
+    v on the nodes of the solid cells, with the interface), in this order, each by MUMPS LU, combined by
+    ``composite_type`` (``PETSc.PC.CompositeType``)."""
+    if newton.kind is not None:
+        raise ValueError("the partitioned split needs a monolithic Jacobian: no interface ALE, no fieldsplit options")
+    domain, V, problem = newton.domain, newton.fields.V, newton.problem
+    comm = domain.mesh.comm
+    bs = V.dofmap.index_map_bs
+    num_owned_nodes = V.dofmap.index_map.size_local
+    solid_nodes = dolfinx.fem.locate_dofs_topological(
+        V, domain.mesh.topology.dim, domain.cell_tags.find(domain.solid_tag)
+    )
+    solid_nodes = solid_nodes[solid_nodes < num_owned_nodes]
+    in_solid = np.zeros(bs * num_owned_nodes, dtype=bool)
+    in_solid[(bs * solid_nodes[:, None] + np.arange(bs)).ravel()] = True
+    # The owned rows of each rank are [v | p] from its first row on
+    offsets, _ = problem.b.getAttr("_blocks")
+    first = problem.A.getOwnershipRange()[0]
+    rows_solid = first + np.flatnonzero(in_solid)
+    rows_fluid = np.concatenate([first + np.flatnonzero(~in_solid), first + np.arange(offsets[1], offsets[-1])])
+    is_fluid = PETSc.IS().createGeneral(rows_fluid.astype(PETSc.IntType), comm=comm)
+    is_solid = PETSc.IS().createGeneral(rows_solid.astype(PETSc.IntType), comm=comm)
+
+    opts = PETSc.Options()
+    prefix = problem.solver.getOptionsPrefix()
+    for split in ("fluid", "solid"):
+        for key, value in BLOCK_OPTIONS.items():
+            opts[f"{prefix}fieldsplit_{split}_{key}"] = value
+    ksp = problem.solver.getKSP()
+    ksp.setType("preonly")
+    pc = ksp.getPC()
+    pc.setType("fieldsplit")
+    pc.setFieldSplitType(composite_type)
+    pc.setFieldSplitIS(("fluid", is_fluid), ("solid", is_solid))
 
 
 def solver_options(mode: str, snes_rtol: float = 1e-10, snes_atol: float = 1e-13, snes_max_it: int = 40) -> dict:
@@ -58,6 +121,8 @@ def solver_options(mode: str, snes_rtol: float = 1e-10, snes_atol: float = 1e-13
         "snes_atol": snes_atol,
         "snes_max_it": snes_max_it,
     }
+    if mode == "partitioned_loose":
+        options |= {"snes_type": "ksponly"}
     if mode == "full":
         options |= {"ksp_type": "gmres", "ksp_rtol": 1e-12, "ksp_atol": 0.0, "ksp_max_it": 200}
         options |= {"ksp_gmres_restart": 200}
@@ -72,6 +137,8 @@ def run_mode(mode: str, snes_rtol: float = 1e-10, snes_atol: float = 1e-13, snes
     p = build_problem(**kwargs)
     if mode == "full":
         attach_exact_jacobian(p.newton, attach_fluid_ale_derivative(p.newton))
+    if mode in PARTITIONED:
+        set_partitioned_split(p.newton, PARTITIONED[mode])
     return run_time_loop(
         p.domain, p.fields, p.forms, p.displacements, p.newton, p.qois, p.run, before_step=p.before_step
     )
