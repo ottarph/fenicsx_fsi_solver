@@ -121,3 +121,30 @@ def test_partitioned_split_converges_to_the_monolithic_solution(coarse_mesh, tmp
     assert iterations["J_0"] < iterations["partitioned_multiplicative"] < iterations["partitioned_additive"]
     assert iterations["partitioned_loose"] == 3
     np.testing.assert_allclose(rows["partitioned_loose"][:, 1], rows["J_0"][:, 1], rtol=1e-3)
+
+
+@pytest.mark.parametrize("acceleration", ["aitken", "anderson"])
+def test_accelerated_partitioned_sweeps(coarse_mesh, tmp_path, acceleration):
+    """Accelerated, the multiplicative sweeps reach the same solution in no more iterations."""
+    from xfsi_solver.scripts.wall_flap_full_newton import run_mode
+
+    rows, iterations = {}, {}
+    for accel in (None, acceleration):
+        qoi_path = tmp_path / f"{accel}.txt"
+        stats = run_mode(
+            "partitioned_multiplicative",
+            snes_rtol=1e-10,
+            snes_atol=1e-13,
+            snes_max_it=100,
+            acceleration=accel,
+            mesh_path=coarse_mesh,
+            T=3 * 0.001,
+            dt_val=0.001,
+            output_path=str(tmp_path / f"{accel}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            snes_converged_reason_on=False,
+        )
+        rows[accel] = np.loadtxt(qoi_path, ndmin=2)
+        iterations[accel] = stats["num_newton_iterations"]
+    np.testing.assert_allclose(rows[acceleration], rows[None], rtol=1e-6, atol=1e-8)
+    assert iterations[acceleration] <= iterations[None]
