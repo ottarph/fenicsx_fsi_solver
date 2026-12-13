@@ -10,6 +10,8 @@ The fluid is light against the solid, rho_s / rho_f = 1700 with the parameters o
 added mass of the fluid is small, unlike in FSI2 (rho_s / rho_f = 10) and FSI3 (1).
 """
 
+from types import SimpleNamespace
+
 from mpi4py import MPI
 
 from xfsi_solver.benchmarks import channel, wall_flap
@@ -35,7 +37,7 @@ QOI_LABELS = {
 } | DET_F_QOI_LABELS
 
 
-def solve(
+def build_problem(
     mesh_path,
     T,
     dt_val,
@@ -79,7 +81,7 @@ def solve(
     interface_pressure_traction_jacobian=False,
     interface_pressure_traction_quadrature_degree=None,
 ):
-    """Solve the flap behind a square head with Newton's method on the velocity and pressure only.
+    """Set up the flap behind a square head with Newton's method on the velocity and pressure only.
 
     The scheme, the Newton solver and their options are those of ``fsi2_simplified.solve``: see there. The
     differences are the set-up, ``xfsi_solver.benchmarks.wall_flap``, and its parameters. The defaults are those
@@ -97,7 +99,10 @@ def solve(
     theta is 0.5 + ``absolute_theta_shift`` or 0.5 + ``relative_theta_shift`` dt, by default 0.5 + dt; the
     source takes theta = 0.55 for the fluid at dt = 0.001.
 
-    Returns the statistics of the time steps of ``xfsi_solver.fsi.time_loop.run_time_loop``.
+    The arguments are those of :func:`solve`. Returns the set-up problem: its ``domain``, ``fields``, ``forms``,
+    ``displacements``, ``newton``, ``qois``, ``run`` and ``before_step``, for ``run_time_loop``. Research scripts
+    attach to it what is not an option of the solver, such as the exact Jacobian of
+    ``xfsi_solver.research.exact_jacobian``.
     """
     run = RunOptions(
         T=T,
@@ -158,7 +163,71 @@ def solve(
         newton_options,
     )
     qois = channel.ChannelQoIs(domain, fields, forms, wall_flap.TIP_POINT, max_quadrature_degree)
-    return run_time_loop(domain, fields, forms, displacements, newton, qois, run, before_step=velocity_bcs.update)
+    return SimpleNamespace(
+        domain=domain,
+        fields=fields,
+        forms=forms,
+        displacements=displacements,
+        newton=newton,
+        qois=qois,
+        run=run,
+        before_step=velocity_bcs.update,
+    )
+
+
+def solve(
+    mesh_path,
+    T,
+    dt_val,
+    output_path,
+    qoi_path,
+    elements={  # noqa: B006
+        "U": ("P", 2, (2,)),
+        "V": ("P", 2, (2,)),
+        "P": ("P", 1),
+    },
+    solver_options=None,
+    mesh_motion_type=None,
+    rho_f=SCHOTT_2018["rho_f"],
+    nu_f=SCHOTT_2018["nu_f"],
+    U=SCHOTT_2018["U"],
+    t_ramp=0.1,
+    rho_s=SCHOTT_2018["rho_s"],
+    mu_s=SCHOTT_2018["mu_s"],
+    nu_s=SCHOTT_2018["nu_s"],
+    absolute_theta_shift=None,
+    relative_theta_shift=None,
+    checkpoint_dir=None,
+    checkpoint_every=None,
+    output_every=None,
+    restart=False,
+    initial_state_dir=None,
+    snapshot_dir=None,
+    snapshot_times=(),
+    gamma_reassemble=0.05,
+    max_quadrature_degree=None,
+    mesh_motion_options=None,
+    newton_log_path=None,
+    snes_atol_momentum=None,
+    snes_atol_mass=None,
+    predict_displacements=True,
+    skip_dirichlet_lifting=True,
+    snes_converged_reason_on=True,
+    interface_ale=False,
+    interface_ale_quadrature_degree=None,
+    interface_ale_rows=("momentum", "mass"),
+    interface_pressure_traction_jacobian=False,
+    interface_pressure_traction_quadrature_degree=None,
+):
+    """Solve the flap behind a square head with Newton's method on the velocity and pressure only, as set up by
+    :func:`build_problem` (see there).
+
+    Returns the statistics of the time steps of ``xfsi_solver.fsi.time_loop.run_time_loop``.
+    """
+    p = build_problem(**locals())
+    return run_time_loop(
+        p.domain, p.fields, p.forms, p.displacements, p.newton, p.qois, p.run, before_step=p.before_step
+    )
 
 
 def main():
