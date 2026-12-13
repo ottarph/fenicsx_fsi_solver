@@ -19,7 +19,6 @@ every cell into quads, so that all cells are quads.
 The markers are those of ``xfsi_solver.benchmarks.wall_flap.PHYSICAL_MARKERS``.
 """
 
-import sys
 from pathlib import Path
 
 import gmsh
@@ -78,7 +77,7 @@ def create_mesh(
     # Other mesh scripts initialize gmsh when they are imported, and leave it initialized
     initialized_here = not gmsh.isInitialized()
     if initialized_here:
-        gmsh.initialize(sys.argv)
+        gmsh.initialize()
     gmsh.model.add("wall_flap")
     occ = gmsh.model.occ
     channel = occ.addRectangle(X_MIN, Y_MIN, 0.0, X_MAX - X_MIN, Y_MAX - Y_MIN)
