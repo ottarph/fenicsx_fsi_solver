@@ -194,10 +194,10 @@ class ExactFluidALEOperator:
 
 def attach_fluid_ale_derivative(newton) -> dict:
     """Assemble C on the whole fluid and S, with C S, after every assembly of the Jacobian of ``newton``, a
-    ``xfsi_solver.fsi.newton.FSINewtonSolver`` with a solid pressure p_S. Returns the dict of
-    :func:`fluid_ale_derivative`, whose "data" also holds "pressure_forms" (:func:`pressure_derivative_forms`),
-    "v_int_rows", the global rows of the owned interface dofs of v, "functions", v, p, p_S, u_s and u_f, and
-    "bcs"."""
+    ``xfsi_solver.fsi.newton.FSINewtonSolver``. Returns the dict of :func:`fluid_ale_derivative`, whose "data"
+    also holds "v_int_rows", the global rows of the owned interface dofs of v, "functions", v, p, u_s and u_f,
+    and "bcs"; with a solid pressure p_S (an incompressible solid), also "pressure_forms"
+    (:func:`pressure_derivative_forms`) and p_S in "functions"."""
     f, forms, domain, displacements = newton.fields, newton.forms, newton.domain, newton.displacements
     fluid_ale = fluid_ale_derivative(
         residual_blocks=newton.residual_blocks,
@@ -212,9 +212,9 @@ def attach_fluid_ale_derivative(newton) -> dict:
         interface_v=displacements.interface_v,
         scale=displacements.theta * displacements.dt,
     )
-    p_S = f.extra["p_S"]
-    fluid_ale["data"].update(
-        pressure_forms=pressure_derivative_forms(
+    p_S = f.extra.get("p_S")
+    if p_S is not None:
+        fluid_ale["data"]["pressure_forms"] = pressure_derivative_forms(
             p=f.p,
             p_S=p_S,
             v=f.v,
@@ -230,9 +230,11 @@ def attach_fluid_ale_derivative(newton) -> dict:
             dx_solid=domain.dx_solid,
             entity_maps=domain.entity_maps,
             max_quadrature_degree=newton.options.max_quadrature_degree,
-        ),
+        )
+    functions = {"v": f.v, "p": f.p, "u_s": f.u_s, "u_f": f.u_f} | ({} if p_S is None else {"p_S": p_S})
+    fluid_ale["data"].update(
         v_int_rows=owned_interface_rows(f.V, domain.mesh, domain.interface_facets, newton.problem),
-        functions={"v": f.v, "p": f.p, "p_S": p_S, "u_s": f.u_s, "u_f": f.u_f},
+        functions=functions,
         bcs=newton.bcs,
     )
     newton._add_jacobian_hook(lambda snes, assembled: fluid_ale["assemble"]())

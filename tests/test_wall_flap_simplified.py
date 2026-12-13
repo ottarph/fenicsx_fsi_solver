@@ -67,3 +67,28 @@ def test_wall_flap_simplified_solve(coarse_mesh, output_dirs):
     assert np.all(np.diff(rows[:, 1]) > 0.0)
     assert np.all(np.abs(rows[1:, 3]) > 0.0)
     np.testing.assert_allclose(rows[:, 5:9], 1.0, atol=1e-4)
+
+
+def test_full_newton_solves_the_same_problem(coarse_mesh, tmp_path):
+    """The exact Jacobian changes Newton's path, not the solution: the QoIs agree with those of interface ALE."""
+    from xfsi_solver.scripts.wall_flap_full_newton import run_mode
+
+    rows = {}
+    for mode in ("full", "interface_ale", "J_0"):
+        qoi_path = tmp_path / f"{mode}.txt"
+        stats = run_mode(
+            mode,
+            snes_rtol=1e-10,
+            snes_atol=1e-13,
+            mesh_path=coarse_mesh,
+            T=3 * 0.001,
+            dt_val=0.001,
+            output_path=str(tmp_path / f"{mode}.vtkhdf"),
+            qoi_path=str(qoi_path),
+            snes_converged_reason_on=False,
+        )
+        # The Jacobian is assembled at every iteration
+        assert stats["num_assemblies"] == stats["num_newton_iterations"]
+        rows[mode] = np.loadtxt(qoi_path, ndmin=2)
+    np.testing.assert_allclose(rows["full"], rows["interface_ale"], rtol=1e-6, atol=1e-12)
+    np.testing.assert_allclose(rows["J_0"], rows["interface_ale"], rtol=1e-6, atol=1e-12)
