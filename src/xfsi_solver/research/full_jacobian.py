@@ -194,13 +194,14 @@ class FullJacobian:
     def assemble(self) -> None:
         blocks = self.blocks()
         nest = PETSc.Mat().createNest([[blocks[r, c] for c in GROUPS] for r in GROUPS], comm=self.comm)
-        matrix = nest.convert("aij")
         if self.matrix is None:
+            self.matrix = nest.convert("aij")
             self._set_up(nest)
         else:
-            self.matrix.destroy()
-        self.matrix = matrix
-        self.ksp.setOperators(matrix)
+            # The same sparsity at every assembly: into the same matrix, so that the factorizations keep their
+            # symbolic analysis
+            nest.convert("aij", out=self.matrix)
+        self.ksp.setOperators(self.matrix)
         for block in blocks.values():
             if block is not None:
                 block.destroy()
