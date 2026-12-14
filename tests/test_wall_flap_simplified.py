@@ -195,3 +195,24 @@ def test_full_jacobian_reproduces_the_other_jacobians(coarse_mesh, tmp_path, ful
     assert full.shape == other.shape
     # The residuals agree down to round-off, about 1e-13 at the end of each step
     np.testing.assert_allclose(full, other, rtol=1e-4, atol=1e-12)
+
+
+def test_full_jacobian_lags_the_mesh_motion_block(coarse_mesh, tmp_path):
+    """The mesh motion block of the solid-first sweep is constant: factorized once, it gives the same steps with
+    fewer factorizations."""
+    from petsc4py import PETSc
+
+    PETSc.Log.begin()
+    factorizations = PETSc.Log.Event("MatLUFactorNum")
+    residuals, counts = {}, {}
+    for lag in ((), ("w",)):
+        before = factorizations.getPerfInfo()["count"]
+        options = {"pc": "multiplicative", "lag": lag}
+        residuals[lag] = _newton_residuals(
+            "full_jacobian", coarse_mesh, tmp_path, f"lag{len(lag)}", full_jacobian=options
+        )
+        counts[lag] = factorizations.getPerfInfo()["count"] - before
+    np.testing.assert_allclose(residuals[("w",)], residuals[()], rtol=1e-10, atol=1e-14)
+    # One factorization fewer per Newton iteration after the first, of the three splits
+    iterations = residuals[()].size - 3  # the rows at it = 0 take no step
+    assert counts[()] - counts[("w",)] == iterations - 1

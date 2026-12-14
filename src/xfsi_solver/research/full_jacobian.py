@@ -24,8 +24,10 @@ exact Newton step.
 The system is assembled after every assembly of the Jacobian, in the groups v_s (v on the nodes of the solid
 cells, with the interface), w, v_f (the other v) and p, block by block, with the blocks in ``drop`` left out, and
 solved for every Newton update by its own KSP (:class:`FullJacobian`), with MUMPS LU or a fieldsplit by groups
-in a given order, each block by MUMPS LU. Only the (v, p) part of the solution is the Newton update: w is still
-set by the mesh motion, from the new interface values. The multiplicative fieldsplit in the order v_s, w,
+in a given order, each block by MUMPS LU. The mesh motion matrix is assembled once, on the reference
+configuration, so the block of w alone never changes: in a fieldsplit where w is a split of its own, its
+factorization is computed once and reused (``lag``). Only the (v, p) part of the solution is the Newton update:
+w is still set by the mesh motion, from the new interface values. The multiplicative fieldsplit in the order v_s, w,
 (v_f, p) is a partitioned iteration in the manner of a Neumann-Dirichlet scheme: the solid with the current
 traction of the fluid, the mesh motion with the new interface, and the fluid with the new interface velocity on
 the moved mesh.
@@ -71,6 +73,10 @@ class FullJacobian:
     - ``drop``: the blocks (row group, column group) to leave out, never a diagonal one.
     - ``interface_ale``, ``mesh_ale``: whether to include C_i S and C_w, the derivative of the residual through
       the interface values and through the interior mesh motion.
+    - ``lag``: the splits of a fieldsplit, by name (their groups joined by "_", as "v_f_p"), factorized only at
+      the first assembly and reused after that. With None, the split ("w",), if there is one: its block is the
+      constant mesh motion matrix, so this changes nothing but the cost. Other splits lagged give a
+      preconditioner from an older Jacobian.
     """
 
     def __init__(
@@ -83,6 +89,7 @@ class FullJacobian:
         drop=(),
         interface_ale: bool = True,
         mesh_ale: bool = True,
+        lag=None,
         options_prefix: str = "full_jacobian_",
     ):
         if newton.kind is not None or newton.interface_ale_terms is not None:
@@ -97,6 +104,13 @@ class FullJacobian:
             raise ValueError(f"unknown pc {pc!r}")
         if pc != "lu" and sorted(g for split in splits for g in split) != sorted(GROUPS):
             raise ValueError(f"the splits {splits} must hold every group of {GROUPS} once")
+        names = ["_".join(split) for split in splits] if pc != "lu" else []
+        if lag is None:
+            lag = ("w",) if "w" in names else ()
+        for name in lag:
+            if name not in names:
+                raise ValueError(f"cannot lag {name!r}: the splits are {names}")
+        self.lag = tuple(lag)
         self.newton, self.data = newton, fluid_ale["data"]
         self.pc_kind, self.splits, self.drop = pc, splits, drop
         self.interface_ale, self.mesh_ale = interface_ale, mesh_ale
@@ -230,6 +244,8 @@ class FullJacobian:
             for name in names:
                 for key, value in LU_OPTIONS.items():
                     opts[f"{prefix}fieldsplit_{name}_{key}"] = value
+                # PCFieldSplit refills the split's submatrix at every assembly, which would refactorize it
+                opts[f"{prefix}fieldsplit_{name}_ksp_reuse_preconditioner"] = name in self.lag
             pc = ksp.getPC()
             pc.setType("fieldsplit")
             pc.setFieldSplitType(

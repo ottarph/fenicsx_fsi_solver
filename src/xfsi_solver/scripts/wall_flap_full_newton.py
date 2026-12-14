@@ -259,6 +259,11 @@ def main():
     parser.add_argument("--drop", action="append", default=[], help="a block row:col to leave out, e.g. v_s:v_f")
     parser.add_argument("--no-interface-ale", action="store_true")
     parser.add_argument("--no-mesh-ale", action="store_true")
+    parser.add_argument(
+        "--lag",
+        help="the splits to factorize only once, comma-separated by name (v_f_p for v_f,p), or none; "
+        "by default the split w, if there is one, whose block is constant",
+    )
     parser.add_argument("--label", help="the name of the outputs, instead of the mode's")
     parser.add_argument("--out-dir", required=True)
     args = parser.parse_args()
@@ -273,6 +278,8 @@ def main():
         "interface_ale": not args.no_interface_ale,
         "mesh_ale": not args.no_mesh_ale,
     }
+    if args.lag is not None:
+        full_jacobian["lag"] = () if args.lag == "none" else tuple(args.lag.split(","))
     if MPI.COMM_WORLD.rank == 0:
         out.mkdir(parents=True, exist_ok=True)
     MPI.COMM_WORLD.barrier()
