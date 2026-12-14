@@ -148,3 +148,50 @@ def test_accelerated_partitioned_sweeps(coarse_mesh, tmp_path, acceleration):
         iterations[accel] = stats["num_newton_iterations"]
     np.testing.assert_allclose(rows[acceleration], rows[None], rtol=1e-6, atol=1e-8)
     assert iterations[acceleration] <= iterations[None]
+
+
+def _newton_residuals(mode, coarse_mesh, tmp_path, label, **kwargs):
+    from xfsi_solver.scripts.wall_flap_full_newton import run_mode
+
+    log_path = tmp_path / f"{label}_newton.txt"
+    run_mode(
+        mode,
+        snes_rtol=1e-10,
+        snes_atol=1e-13,
+        snes_max_it=100,
+        mesh_path=coarse_mesh,
+        T=3 * 0.001,
+        dt_val=0.001,
+        output_path=str(tmp_path / f"{label}.vtkhdf"),
+        qoi_path=str(tmp_path / f"{label}.txt"),
+        newton_log_path=str(log_path),
+        snes_converged_reason_on=False,
+        **kwargs,
+    )
+    return np.loadtxt(log_path)[:, 4]
+
+
+@pytest.mark.parametrize(
+    ("full_jacobian", "mode"),
+    [
+        ({}, "full"),
+        ({"interface_ale": False, "mesh_ale": False}, "J_0"),
+        (
+            {
+                "pc": "multiplicative",
+                "splits": (("v_f", "p"), ("w",), ("v_s",)),
+                "mesh_ale": False,
+                "interface_ale": False,
+            },
+            "partitioned_multiplicative",
+        ),
+    ],
+)
+def test_full_jacobian_reproduces_the_other_jacobians(coarse_mesh, tmp_path, full_jacobian, mode):
+    """The assembled full Jacobian, by LU, takes the Newton steps of the matrix-free exact Jacobian, and those of
+    J_0 without the ALE terms; split fluid first, those of the partitioned sweep on J_0."""
+    full = _newton_residuals("full_jacobian", coarse_mesh, tmp_path, "fj", full_jacobian=full_jacobian)
+    other = _newton_residuals(mode, coarse_mesh, tmp_path, mode)
+    assert full.shape == other.shape
+    # The residuals agree down to round-off, about 1e-13 at the end of each step
+    np.testing.assert_allclose(full, other, rtol=1e-4, atol=1e-12)

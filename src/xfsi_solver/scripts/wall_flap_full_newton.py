@@ -28,6 +28,13 @@ differs only in the Jacobian (``MODES``):
 - ``partitioned_loose``: one multiplicative sweep per time step and no more (SNES ``ksponly``), from the
   predicted displacements: a loosely coupled, staggered scheme, which does not solve the monolithic problem.
 
+- ``full_jacobian``: the full Jacobian with the mesh motion unknowns, assembled
+  (``xfsi_solver.research.full_jacobian``), by MUMPS LU (``--full-pc lu``, the exact Newton step, as ``full``)
+  or a fieldsplit in groups of v_s, w (the mesh motion), v_f and p (``--full-pc multiplicative|additive``,
+  ``--splits``, by default v_s, then w, then (v_f, p)), with blocks left out (``--drop``) and the derivative
+  through the interface values or the interior mesh motion left out (``--no-interface-ale``,
+  ``--no-mesh-ale``).
+
 The iterations of the partitioned modes can be accelerated (``--acceleration``, :class:`SweepAcceleration`) by
 Aitken's dynamic relaxation or by Anderson acceleration, both applied to the update of each sweep, on all of
 (v, p), across the iterations of a time step.
@@ -54,6 +61,7 @@ from petsc4py import PETSc
 from xfsi_solver.fsi.time_loop import run_time_loop
 from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
 from xfsi_solver.research.exact_jacobian import attach_exact_jacobian, attach_fluid_ale_derivative
+from xfsi_solver.research.full_jacobian import attach_full_jacobian
 from xfsi_solver.solvers.wall_flap_simplified import build_problem
 
 # The keyword arguments of wall_flap_simplified.build_problem for each Jacobian; "full" also gets the exact
@@ -66,6 +74,7 @@ MODES = {
     "partitioned_multiplicative": {},
     "partitioned_additive": {},
     "partitioned_loose": {},
+    "full_jacobian": {},
 }
 PARTITIONED = {
     "partitioned_multiplicative": PETSc.PC.CompositeType.MULTIPLICATIVE,
@@ -207,11 +216,13 @@ def run_mode(
     snes_max_it: int = 40,
     acceleration: str | None = None,
     anderson_depth: int = 5,
+    full_jacobian: dict | None = None,
     **solve_kwargs,
 ):
     """Run wall_flap_simplified with the Jacobian of ``mode`` and the arguments ``solve_kwargs`` of its
     ``build_problem``, without Jacobian reuse, and for a partitioned mode the ``acceleration`` of its sweeps
-    ("aitken", "anderson" or None). Returns the statistics of the run."""
+    ("aitken", "anderson" or None), and for ``full_jacobian`` the keyword arguments ``full_jacobian`` of
+    ``FullJacobian``. Returns the statistics of the run."""
     kwargs = solve_kwargs | MODES[mode]
     kwargs |= {"gamma_reassemble": None, "solver_options": solver_options(mode, snes_rtol, snes_atol, snes_max_it)}
     p = build_problem(**kwargs)
@@ -219,8 +230,10 @@ def run_mode(
         attach_exact_jacobian(p.newton, attach_fluid_ale_derivative(p.newton))
     if mode in PARTITIONED:
         set_partitioned_split(p.newton, PARTITIONED[mode])
+    if mode == "full_jacobian":
+        attach_full_jacobian(p.newton, attach_fluid_ale_derivative(p.newton), **(full_jacobian or {}))
     if acceleration is not None:
-        if mode not in PARTITIONED:
+        if mode not in PARTITIONED and mode != "full_jacobian":
             raise ValueError("acceleration is for the partitioned modes")
         SweepAcceleration(p.newton, acceleration, depth=anderson_depth)
     return run_time_loop(
@@ -241,11 +254,25 @@ def main():
     parser.add_argument("--snes-max-it", type=int, default=40)
     parser.add_argument("--acceleration", choices=["aitken", "anderson"], help="of the partitioned sweeps")
     parser.add_argument("--anderson-depth", type=int, default=5)
+    parser.add_argument("--full-pc", choices=["lu", "multiplicative", "additive"], default="lu")
+    parser.add_argument("--splits", default="v_s/w/v_f,p", help="the splits of --full-pc, in order")
+    parser.add_argument("--drop", action="append", default=[], help="a block row:col to leave out, e.g. v_s:v_f")
+    parser.add_argument("--no-interface-ale", action="store_true")
+    parser.add_argument("--no-mesh-ale", action="store_true")
+    parser.add_argument("--label", help="the name of the outputs, instead of the mode's")
     parser.add_argument("--out-dir", required=True)
     args = parser.parse_args()
 
     out = Path(args.out_dir)
-    stem = out / (args.mode if args.acceleration is None else f"{args.mode}_{args.acceleration}")
+    name = args.label or (args.mode if args.acceleration is None else f"{args.mode}_{args.acceleration}")
+    stem = out / name
+    full_jacobian = {
+        "pc": args.full_pc,
+        "splits": tuple(tuple(split.split(",")) for split in args.splits.split("/")),
+        "drop": [tuple(block.split(":")) for block in args.drop],
+        "interface_ale": not args.no_interface_ale,
+        "mesh_ale": not args.no_mesh_ale,
+    }
     if MPI.COMM_WORLD.rank == 0:
         out.mkdir(parents=True, exist_ok=True)
     MPI.COMM_WORLD.barrier()
@@ -256,6 +283,7 @@ def main():
         snes_max_it=args.snes_max_it,
         acceleration=args.acceleration,
         anderson_depth=args.anderson_depth,
+        full_jacobian=full_jacobian if args.mode == "full_jacobian" else None,
         mesh_path=args.mesh,
         T=args.t0 + args.steps * args.dt,
         dt_val=args.dt,
