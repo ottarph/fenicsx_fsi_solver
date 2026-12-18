@@ -38,6 +38,57 @@ conda run --no-capture-output -n fenicsx-env .venv/bin/python -m pytest
   cores, so leave cores free and follow the core-count rules under "Running MPI simulations". Tests must write
   only under `tmp_path`, never to a fixed path, or workers can collide.
 
+- `data/` is gitignored. Generate the coarse test meshes once per checkout with
+  `.venv/bin/python -m xfsi_solver.scripts.create_test_meshes` (a worktree can symlink the main checkout's `data/`).
+- `XFSI_KEEP_TEST_OUTPUT=1` keeps each test's solver output under `output/test/` instead of discarding it.
+
+# Repository layout
+
+- `src/xfsi_solver/fsi/` is the shared solver core (`FSIDomain`, `FSIFields`, `FSIForms` with the models of
+  `models.py`, `DisplacementUpdate`, `FSINewtonSolver`/`NewtonOptions`, `RunOptions`/`run_time_loop`).
+  `benchmarks/channel.py` holds the markers, boundary conditions and QoIs of the FSI2 and 3D channel benchmarks,
+  `mesh_motion/` the mesh motion problems, `petsc_options/` the PETSc option sets.
+- `solvers/fsi2_simplified.py`, `fsi2_incompressible.py` and `threeDfsi_simplified.py` are built on the core and
+  are the production solvers. The other modules in `solvers/` (`fsi2_harmonic*`, `fsi2_biharmonic_*`,
+  `threeDfsi_mixed`, `threeDfsi_c0ip`) are older self-contained monolithic solvers that keep u, v, p as unknowns;
+  they are kept for reference and tests and stay first order in time on a moving mesh.
+  `docs/restricted-iterative-solver.md` describes the restricted test functions and fieldsplit solver of
+  `fsi2_biharmonic_mixed`.
+- `component_solvers/` holds single-physics solvers (fluid, solid, mesh motion) used to develop each piece in
+  isolation, and `dfg_2d_3` (fluid only). Their names are a base problem (`navier_stokes`, `solid_elasticity`, ...)
+  plus suffixes: `static` (one steady solve), `ALE` (moving mesh), `mm` (mesh motion solved monolithically with the
+  flow every step, rather than read from a precomputed table), `mm_bih` (as `mm`, biharmonic), `fullmesh`
+  (interface measures on the parent mesh via `entity_maps`).
+- The coupled solvers are named by benchmark (`fsi2`, `threeDfsi`), mesh motion (`harmonic`, `biharmonic`) and
+  variant: `lagrange` (interface coupled by Lagrange multipliers), `simple` (standard monolithic, Newton + MUMPS),
+  `fulljacobian` (restricted test functions, full Jacobian), `mixed` (restricted test functions, mixed biharmonic
+  form, approximate Jacobian, fieldsplit), `c0ip` (as `mixed`, C0 interior penalty biharmonic), `simplified`
+  (Newton on (v, p) only, on the core). All define the pressure on a fluid submesh; the old `diffmesh` suffix for
+  that was dropped.
+- `component_benchmarks/` runs and compares the CSM, CFD and FSI tests of Turek & Hron (2006) and Turek et al.
+  (2010), and `taylor_green_ale.py`, the moving-domain Taylor-Green verification of `FSIForms`.
+- `research/` holds tools that are not solver options (e.g. the exact Jacobian through the mesh motion).
+
+# Solver outputs and restarts
+
+- Each solver module has a `solve(...)` and a `main()` with example arguments, run as
+  `python -m xfsi_solver.solvers.<name> [--restart] [--initial-state-dir DIR] [--snapshot-times ...]`.
+- `main()` writes QoIs (t, drag, lift, tip displacement, and for the core solvers the sampled det(F) range) to
+  `output/qoi/<script>.txt`, checkpoints to `output/checkpoints/<script>/`, Newton logs to
+  `output/qoi/<script>_newton.txt`.
+- The core solvers write VTKHDF (`xfsi_solver.tools.vtkhdf`) every `output_every` steps to
+  `output/pv/<script>.vtkhdf`; their checkpoints and snapshots are VTKHDF too, and they also read the io4dolfinx
+  `.bp` checkpoints of the older solvers, which write VTX `.bp` output with `vtx_save_every`.
+  `scripts/convert_to_vtkhdf.py` converts old `.bp` output and checkpoints.
+- A restart (`restart=True`) continues from the latest checkpoint, may use another rank count, drops QoI rows after
+  the checkpoint and appends; output goes to a new file (`restart_output_path`). `initial_state_dir` starts a new
+  run from another run's checkpoint. Checkpoints hold u, v, p only (no mesh motion fields), so runs with different
+  mesh motions can start from each other. `fsi2_harmonic_lagrange` does not checkpoint its multipliers.
+- `scripts/plot_qois.py` plots QoI files into `output/figures/qoi/<script>/`; `plot_fsi3d_time_steps.py` compares
+  3D runs with Failer & Richter over [9, 10]. `scripts/prepare_FSI2_reference_values.py` turns FeatFlow's
+  `ref_fsi2.point` (placed at the repository root) into `data/fsi2_reference.txt` and
+  `data/fsi2_reference_split.txt`.
+
 # Knowledge library
 
 What is known about this code (results, decisions, runs, pitfalls) is kept in a separate, private library at
