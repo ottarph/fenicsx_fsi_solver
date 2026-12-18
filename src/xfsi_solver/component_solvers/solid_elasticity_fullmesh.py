@@ -4,8 +4,8 @@
 
 import sys
 
-import dolfinx as dfx
-import dolfinx.fem.petsc  # noqa: F401
+import dolfinx
+import dolfinx.fem.petsc
 import numpy as np
 import ufl
 from mpi4py.MPI import COMM_WORLD as comm
@@ -24,11 +24,11 @@ PHYSICAL_MARKERS = {
 }
 
 
-def solve(mesh_path, T, dt_val, output_path):
+def solve(mesh_path, T, dt_val, output_path, vtx_save_every=None):
 
     # load mesh and meshtags
 
-    with dfx.io.XDMFFile(comm, mesh_path, "r") as infile:
+    with dolfinx.io.XDMFFile(comm, mesh_path, "r") as infile:
         mesh = infile.read_mesh()
         cell_tags = infile.read_meshtags(mesh, name="Cell tags")
         mesh.topology.create_connectivity(1, 2)
@@ -45,7 +45,7 @@ def solve(mesh_path, T, dt_val, output_path):
 
     # create submeshes for fluid and solid
 
-    solid_mesh, solid_cell_map, solid_vertex_map, _ = dfx.mesh.create_submesh(
+    solid_mesh, solid_cell_map, solid_vertex_map, _ = dolfinx.mesh.create_submesh(
         mesh, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["solid"])
     )
 
@@ -55,7 +55,9 @@ def solve(mesh_path, T, dt_val, output_path):
     solid_mesh.topology.create_connectivity(1, 2)
 
     # transfer meshtags to submeshes
-    solid_facet_tags = dfx.mesh.transfer_meshtags_to_submesh(facet_tags, solid_mesh, solid_vertex_map, solid_cell_map)
+    solid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
+        facet_tags, solid_mesh, solid_vertex_map, solid_cell_map
+    )
 
     # Create measure with  meshtags
 
@@ -82,26 +84,26 @@ def solve(mesh_path, T, dt_val, output_path):
 
     # create problem parameters
 
-    rho_s = dfx.fem.Constant(mesh, 0.8e3)
-    lambda_s = dfx.fem.Constant(mesh, 1e5)
-    mu_s = dfx.fem.Constant(mesh, 2e7)
+    rho_s = dolfinx.fem.Constant(mesh, 0.8e3)
+    lambda_s = dolfinx.fem.Constant(mesh, 1e5)
+    mu_s = dolfinx.fem.Constant(mesh, 2e7)
 
-    dt = dfx.fem.Constant(mesh, dt_val)
+    dt = dolfinx.fem.Constant(mesh, dt_val)
     t0 = 0.0
 
-    g = dfx.fem.Constant(mesh, (0.0, -9.81 * 4))
-    traction = dfx.fem.Constant(mesh, (0.0, 0.0))
+    g = dolfinx.fem.Constant(mesh, (0.0, -9.81 * 4))
+    traction = dolfinx.fem.Constant(mesh, (0.0, 0.0))
 
     # create function spaces
 
-    U = dfx.fem.functionspace(solid_mesh, ("CG", 2, (2,)))
-    V = dfx.fem.functionspace(solid_mesh, ("CG", 2, (2,)))
+    U = dolfinx.fem.functionspace(solid_mesh, ("CG", 2, (2,)))
+    V = dolfinx.fem.functionspace(solid_mesh, ("CG", 2, (2,)))
     W = ufl.MixedFunctionSpace(U, V)
 
     # create functions
 
-    u, v = dfx.fem.Function(U), dfx.fem.Function(V)
-    u_old, v_old = dfx.fem.Function(U), dfx.fem.Function(V)
+    u, v = dolfinx.fem.Function(U), dolfinx.fem.Function(V)
+    u_old, v_old = dolfinx.fem.Function(U), dolfinx.fem.Function(V)
 
     du, dv = ufl.TestFunctions(W)
 
@@ -119,11 +121,11 @@ def solve(mesh_path, T, dt_val, output_path):
 
     # create Dirichlet boundary condition
 
-    bc_func = dfx.fem.Function(U)
+    bc_func = dolfinx.fem.Function(U)
     bc_func.x.array[:] = 0.0
     bc_facets = solid_facet_tags.find(PHYSICAL_MARKERS["solid_obstacle_interface"])
-    bc_dofs = dfx.fem.locate_dofs_topological(U, solid_mesh.geometry.dim - 1, bc_facets)
-    bc = dfx.fem.dirichletbc(bc_func, bc_dofs)
+    bc_dofs = dolfinx.fem.locate_dofs_topological(U, solid_mesh.geometry.dim - 1, bc_facets)
+    bc = dolfinx.fem.dirichletbc(bc_func, bc_dofs)
 
     bcs = [bc]
 
@@ -142,7 +144,7 @@ def solve(mesh_path, T, dt_val, output_path):
     atol = 1.0e-8
     rtol = 1.0e-8
 
-    problem = dfx.fem.petsc.NonlinearProblem(
+    problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocked,
         [u, v],
         bcs=bcs,
@@ -161,12 +163,23 @@ def solve(mesh_path, T, dt_val, output_path):
         },
     )
 
-    writer = dfx.io.VTXWriter(comm, output_path, [u])
+    # With vtx_save_every=None, no VTX output is written; otherwise a snapshot every vtx_save_every steps.
+    writers = []
+    if vtx_save_every is not None:
+        writers = [dolfinx.io.VTXWriter(comm, output_path, [u])]
+
+    def write_output(t, step):
+        """Write the VTX snapshot of the state at time t, every vtx_save_every steps."""
+        if vtx_save_every is not None and step % vtx_save_every == 0:
+            for writer in writers:
+                writer.write(t)
 
     t = t0
+    step = 0
 
     while t < T:
         t += dt.value
+        step += 1
 
         u_old.x.array[:] = u.x.array
         v_old.x.array[:] = v.x.array
@@ -177,14 +190,15 @@ def solve(mesh_path, T, dt_val, output_path):
             print(f"\n{t = :.3f}")
 
         problem.solve()
-        check_converged(problem, f"t = {t:.4f}", writers=[writer])
+        check_converged(problem, f"t = {t:.4f}", writers=writers)
 
         if comm.rank == 0:
             sys.stdout.flush()
 
-        writer.write(t)
+        write_output(t, step)
 
-    writer.close()
+    for writer in writers:
+        writer.close()
 
     return
 
@@ -195,6 +209,7 @@ def main():
         T=0.2,
         dt_val=0.0025,
         output_path="output/pv/solid_elasticity_fm.bp",
+        vtx_save_every=1,
     )
 
 

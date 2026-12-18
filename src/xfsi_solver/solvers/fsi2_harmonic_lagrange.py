@@ -1,16 +1,29 @@
 import sys
-from pathlib import Path
+import warnings
 from timeit import default_timer as timer
 
-import basix.ufl
-import dolfinx as dfx
-import dolfinx.fem.petsc  # noqa: F401
+import dolfinx
+import dolfinx.fem.petsc
 import numpy as np
 import ufl
-from mpi4py import MPI
 from mpi4py.MPI import COMM_WORLD as comm
 
+from xfsi_solver.scripts.plot_qois import LAGRANGE_QOI_LABELS, plot_run_qois
+from xfsi_solver.tools.checkpoint import check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
+from xfsi_solver.tools.parameters import lame_lambda, theta_value
+from xfsi_solver.tools.qoi import (
+    LAGRANGE_QOI_HEADER,
+    append_qoi_row,
+    assemble_force,
+    assemble_gap_norm,
+    drag_lift_forms,
+    find_point_dof,
+    init_qoi_file,
+    interface_gap_forms,
+    point_value,
+)
+from xfsi_solver.tools.quadrature import cap_quadrature_degree, quadrature_description
 
 PHYSICAL_MARKERS = {
     "solid": 1,
@@ -31,12 +44,38 @@ def solve(
     output_path,
     output_path_p,
     qoi_path,
+    elements={  # noqa: B006
+        "U_f": ("P", 2, (2,)),
+        "V_f": ("P", 2, (2,)),
+        "U_s": ("P", 2, (2,)),
+        "V_s": ("P", 2, (2,)),
+        "P": ("P", 1),
+        "Lu": ("P", 1, (2,)),
+        "Lv": ("P", 1, (2,)),
+    },
+    rho_f=1.0e3,
+    nu_f=1.0e-3,
+    rho_s=1.0e4,
+    mu_s=5.0e5,
+    nu_s=None,
+    lambda_s=None,
+    U_bar=1.0,
+    H=0.41,
+    absolute_theta_shift=None,
+    relative_theta_shift=None,
     checkpoint_dir=None,
     checkpoint_every=None,
+    vtx_save_every=None,
     restart=False,
+    initial_state_dir=None,
+    move_reference_domain=False,
+    max_quadrature_degree=None,
+    snes_converged_reason_on=True,
 ):
     """Solve the FSI2 benchmark up to time ``T``, in ``round((T - t0) / dt_val)`` time
-    steps, writing the initial state at ``t0`` as the first QoI row and VTX snapshot.
+    steps, writing the initial state at ``t0`` as the first QoI row and, with
+    ``vtx_save_every``, as the first VTX snapshot. With ``vtx_save_every=None``, no VTX
+    output is written; otherwise a snapshot is written every ``vtx_save_every`` steps.
 
     With ``checkpoint_dir`` and ``checkpoint_every``, a restart checkpoint of
     the state is saved in ``checkpoint_dir`` every ``checkpoint_every`` time
@@ -47,18 +86,58 @@ def solve(
     VTX output is written to new files with a ``_from_t<time>`` suffix, since
     ``VTXWriter`` cannot append.
 
+    With ``initial_state_dir``, the run instead starts from the state in the latest checkpoint
+    in ``initial_state_dir``, written by another run, possibly with another ``dt_val``. ``t0`` is
+    the time of that checkpoint, the run writes its own QoI file, VTX output and checkpoints,
+    and it only reads from ``initial_state_dir``. A restart of such a run continues it from
+    the same ``t0``.
+
+    With ``move_reference_domain=True``, the mesh motion acts on the displacement since the start
+    state instead of on the whole displacement: the mesh equation is that of u_f - u_f_ref, with u_f_ref
+    the u_f of the start state, fixed through the run. The start state then satisfies the mesh
+    equation, so a run from the state of a solver with another mesh motion, such as fsi2_simplified,
+    starts without a jump in the mesh velocity (u_f - u_f_old) / dt in the fluid. The other equations
+    still use the whole displacement u_f. u_f_ref is stored in the checkpoints and read back on a
+    restart, which must also pass ``move_reference_domain=True``; a restart without it would measure
+    the mesh motion against the original domain again. On a run from rest, u_f_ref = 0, and the run is
+    the same as without it.
+
     The Lagrange multipliers ``lambda_u`` and ``lambda_v`` are not
-    checkpointed, so a restart starts them from zero; see the comment where
-    the checkpointer is set up.
+    checkpointed, so a restart, or a run from ``initial_state_dir``, starts
+    them from zero; see the comment where the checkpointer is set up.
+
+    ``elements`` maps the name of each function space (``U_f``, ``V_f``, ``U_s``, ``V_s``, ``P``,
+    ``Lu``, ``Lv``) to its element, the tuple passed to ``dolfinx.fem.functionspace``; the default
+    is P2 for the displacements and velocities, P1 for the pressure and P1 for the multipliers.
+
+    The physical parameters default to the FSI2 benchmark: ``rho_f = 1e3``, ``nu_f = 1e-3``,
+    ``rho_s = 1e4``, ``mu_s = 5e5``, mean inflow velocity ``U_bar = 1`` and channel height
+    ``H = 0.41``. The first Lamé parameter of the solid is given either as ``lambda_s`` or through
+    the Poisson ratio ``nu_s`` (default ``nu_s = 0.4``); giving both raises ``ValueError``. The
+    time stepping uses theta = 0.5 + ``absolute_theta_shift``, or theta = 0.5 +
+    ``relative_theta_shift * dt_val``; the default is ``relative_theta_shift = 1.0``, and giving
+    both shifts raises ``ValueError``.
+
+    If ``max_quadrature_degree`` is given, the quadrature degree of the residual, and so of its
+    Jacobian, and of the drag and lift is capped at it: integrals for which UFL estimates a higher
+    degree are integrated inexactly at that degree, and the others keep their estimate. With the
+    default None, every integral keeps the degree UFL estimates. The interface gap diagnostics keep the
+    degree UFL estimates.
+
+    With ``snes_converged_reason_on=False``, the SNES does not print why each Newton solve stopped.
+    Printing it makes PETSc keep a stdout viewer for the communicator of the mesh, in a table of
+    fixed size, until PetscFinalize, so a process that creates a few hundred meshes, such as the
+    test suite, which turns it off in tests/conftest.py, overflows the table and crashes.
     """
-    if restart and checkpoint_dir is None:
-        raise ValueError("restart=True requires checkpoint_dir")
-    if checkpoint_every is not None and checkpoint_dir is None:
-        raise ValueError("checkpoint_every requires checkpoint_dir")
+    check_start_options(restart, checkpoint_dir, checkpoint_every, initial_state_dir)
+    theta_val = theta_value(dt_val, absolute_theta_shift, relative_theta_shift, 1.0)
+    if nu_s is None and lambda_s is None:
+        nu_s = 0.4
+    lambda_s_val = lame_lambda(mu_s, nu_s, lambda_s)
 
     # load mesh and meshtags
 
-    with dfx.io.XDMFFile(comm, mesh_path, "r") as infile:
+    with dolfinx.io.XDMFFile(comm, mesh_path, "r") as infile:
         mesh = infile.read_mesh()
         cell_tags = infile.read_meshtags(mesh, name="Cell tags")
         mesh.topology.create_connectivity(1, 2)
@@ -75,10 +154,10 @@ def solve(
 
     # create submeshes for fluid and solid
 
-    fluid_mesh, fluid_cell_map, fluid_vertex_map, _ = dfx.mesh.create_submesh(
+    fluid_mesh, fluid_cell_map, fluid_vertex_map, _ = dolfinx.mesh.create_submesh(
         mesh, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["ALE_fluid"])
     )
-    solid_mesh, solid_cell_map, solid_vertex_map, _ = dfx.mesh.create_submesh(
+    solid_mesh, solid_cell_map, solid_vertex_map, _ = dolfinx.mesh.create_submesh(
         mesh, mesh.topology.dim, cell_tags.find(PHYSICAL_MARKERS["solid"])
     )
 
@@ -125,7 +204,7 @@ def solve(
     dS_interface = ufl.Measure("dS", domain=mesh, subdomain_data=[(new_tag_dS, idata.flatten())])(new_tag_dS)
     fluid_side, solid_side = ("+", "-") if fluid_is_first_side else ("-", "+")
 
-    gamma_mesh, gamma_facet_map, gamma_vertex_map, _ = dfx.mesh.create_submesh(
+    gamma_mesh, gamma_facet_map, gamma_vertex_map, _ = dolfinx.mesh.create_submesh(
         mesh, mesh.topology.dim - 1, interface_facets
     )
 
@@ -138,30 +217,36 @@ def solve(
 
     fluid_mesh.topology.create_connectivity(1, 2)
     solid_mesh.topology.create_connectivity(1, 2)
-    fluid_facet_tags = dfx.mesh.transfer_meshtags_to_submesh(facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map)
-    solid_facet_tags = dfx.mesh.transfer_meshtags_to_submesh(facet_tags, solid_mesh, solid_vertex_map, solid_cell_map)
+    fluid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
+        facet_tags, fluid_mesh, fluid_vertex_map, fluid_cell_map
+    )
+    solid_facet_tags = dolfinx.mesh.transfer_meshtags_to_submesh(
+        facet_tags, solid_mesh, solid_vertex_map, solid_cell_map
+    )
 
     # create problem parameters
 
-    rho_f = dfx.fem.Constant(mesh, 1.0e3)
-    nu_f = dfx.fem.Constant(mesh, 1.0e-3)
+    rho_f = dolfinx.fem.Constant(mesh, rho_f)
+    nu_f = dolfinx.fem.Constant(mesh, nu_f)
 
-    rho_s = dfx.fem.Constant(mesh, 1.0e4)
-    mu_s = dfx.fem.Constant(mesh, 5.0e5)
-    nu_s = dfx.fem.Constant(mesh, 0.4)
-    lambda_s = dfx.fem.Constant(mesh, -mu_s.value / (1 - 0.5 / nu_s.value))
-    # lambda_s = dfx.fem.Constant(mesh, 2e6)
+    rho_s = dolfinx.fem.Constant(mesh, rho_s)
+    mu_s = dolfinx.fem.Constant(mesh, mu_s)
+    lambda_s = dolfinx.fem.Constant(mesh, lambda_s_val)
 
-    U_bar = 1.0
-    H = 0.41
+    t0 = start_time(mesh, restart, checkpoint_dir, initial_state_dir)
+    dt = dolfinx.fem.Constant(mesh, dt_val)
 
-    t0 = 0.0
-    dt = dfx.fem.Constant(mesh, dt_val)
+    theta = dolfinx.fem.Constant(mesh, theta_val)
 
-    theta = dfx.fem.Constant(mesh, 0.5 + dt.value)
-
-    save_every = 8
     num_steps = round((T - t0) / dt_val)
+    if vtx_save_every is not None and num_steps < vtx_save_every:
+        warnings.warn(
+            f"vtx_save_every ({vtx_save_every}) is larger than the total number of time "
+            f"steps ({num_steps}); at most one VTX snapshot will be written to "
+            f"{output_path!r} or {output_path_p!r}, which is not a usable time "
+            f"series in ParaView.",
+            stacklevel=2,
+        )
 
     # create function spaces
     #
@@ -171,24 +256,27 @@ def solve(
     # multiplier spaces Lu, Lv (defined on the interface submesh gamma_mesh)
     # instead of through shared degrees of freedom.
 
-    U_f = dfx.fem.functionspace(fluid_mesh, ("CG", 2, (2,)))
-    V_f = dfx.fem.functionspace(fluid_mesh, ("CG", 2, (2,)))
-    U_s = dfx.fem.functionspace(solid_mesh, ("CG", 2, (2,)))
-    V_s = dfx.fem.functionspace(solid_mesh, ("CG", 2, (2,)))
-    P = dfx.fem.functionspace(fluid_mesh, ("CG", 1))
-    Lu = dfx.fem.functionspace(gamma_mesh, ("CG", 1, (2,)))
-    Lv = dfx.fem.functionspace(gamma_mesh, ("CG", 1, (2,)))
+    U_f = dolfinx.fem.functionspace(fluid_mesh, elements["U_f"])
+    V_f = dolfinx.fem.functionspace(fluid_mesh, elements["V_f"])
+    U_s = dolfinx.fem.functionspace(solid_mesh, elements["U_s"])
+    V_s = dolfinx.fem.functionspace(solid_mesh, elements["V_s"])
+    P = dolfinx.fem.functionspace(fluid_mesh, elements["P"])
+    Lu = dolfinx.fem.functionspace(gamma_mesh, elements["Lu"])
+    Lv = dolfinx.fem.functionspace(gamma_mesh, elements["Lv"])
     W = ufl.MixedFunctionSpace(U_f, V_f, U_s, V_s, P, Lu, Lv)
 
     # create functions
 
-    u_f, v_f = dfx.fem.Function(U_f, name="u_f"), dfx.fem.Function(V_f, name="v_f")
-    u_s, v_s = dfx.fem.Function(U_s, name="u_s"), dfx.fem.Function(V_s, name="v_s")
-    p = dfx.fem.Function(P, name="p")
-    lambda_u, lambda_v = dfx.fem.Function(Lu, name="lambda_u"), dfx.fem.Function(Lv, name="lambda_v")
+    u_f, v_f = dolfinx.fem.Function(U_f, name="u_f"), dolfinx.fem.Function(V_f, name="v_f")
+    u_s, v_s = dolfinx.fem.Function(U_s, name="u_s"), dolfinx.fem.Function(V_s, name="v_s")
+    p = dolfinx.fem.Function(P, name="p")
+    lambda_u, lambda_v = dolfinx.fem.Function(Lu, name="lambda_u"), dolfinx.fem.Function(Lv, name="lambda_v")
 
-    u_f_old, v_f_old = dfx.fem.Function(U_f), dfx.fem.Function(V_f)
-    u_s_old, v_s_old = dfx.fem.Function(U_s), dfx.fem.Function(V_s)
+    u_f_old, v_f_old = dolfinx.fem.Function(U_f), dolfinx.fem.Function(V_f)
+    u_s_old, v_s_old = dolfinx.fem.Function(U_s), dolfinx.fem.Function(V_s)
+    # The u_f of the start state, which the mesh motion is measured against with
+    # move_reference_domain=True, set once the start state is read
+    u_f_ref = dolfinx.fem.Function(U_f, name="u_f_ref")
 
     du_f, dv_f, du_s, dv_s, dp, dlambda_u, dlambda_v = ufl.TestFunctions(W)
 
@@ -196,7 +284,7 @@ def solve(
 
     from functools import reduce
 
-    inflow_bc_func = dfx.fem.Function(V_f)
+    inflow_bc_func = dolfinx.fem.Function(V_f)
     inflow_bc_func.x.array[:] = 0.0
     inflow_bc_facets = reduce(
         np.union1d,
@@ -204,9 +292,9 @@ def solve(
             fluid_facet_tags.find(PHYSICAL_MARKERS["inflow"]),
         ],
     )
-    inflow_bc_dofs = dfx.fem.locate_dofs_topological(V_f, fluid_mesh.geometry.dim - 1, inflow_bc_facets)
+    inflow_bc_dofs = dolfinx.fem.locate_dofs_topological(V_f, fluid_mesh.geometry.dim - 1, inflow_bc_facets)
 
-    inflow_bc = dfx.fem.dirichletbc(inflow_bc_func, inflow_bc_dofs)
+    inflow_bc = dolfinx.fem.dirichletbc(inflow_bc_func, inflow_bc_dofs)
 
     class InflowFunc:
         def __init__(self, t: float = 0.0):
@@ -219,7 +307,7 @@ def solve(
                 values[0] *= 0.5 * (1.0 - np.cos(0.5 * np.pi * self.t))
             return values
 
-    noslip_bc_func = dfx.fem.Function(V_f)
+    noslip_bc_func = dolfinx.fem.Function(V_f)
     noslip_bc_func.x.array[:] = 0.0
     noslip_bc_facets = reduce(
         np.union1d,
@@ -228,13 +316,13 @@ def solve(
             fluid_facet_tags.find(PHYSICAL_MARKERS["channel_side"]),
         ],
     )
-    noslip_bc_dofs = dfx.fem.locate_dofs_topological(V_f, fluid_mesh.geometry.dim - 1, noslip_bc_facets)
+    noslip_bc_dofs = dolfinx.fem.locate_dofs_topological(V_f, fluid_mesh.geometry.dim - 1, noslip_bc_facets)
 
-    noslip_bc = dfx.fem.dirichletbc(noslip_bc_func, noslip_bc_dofs)
+    noslip_bc = dolfinx.fem.dirichletbc(noslip_bc_func, noslip_bc_dofs)
 
     # Create ALE Dirichlet boundary condition (mesh motion, fluid domain only)
 
-    u_f_bc_func = dfx.fem.Function(U_f)
+    u_f_bc_func = dolfinx.fem.Function(U_f)
     u_f_bc_func.x.array[:] = 0.0
     u_f_bc_facets = reduce(
         np.union1d,
@@ -245,21 +333,21 @@ def solve(
             fluid_facet_tags.find(PHYSICAL_MARKERS["outflow"]),
         ],
     )
-    u_f_bc_dofs = dfx.fem.locate_dofs_topological(U_f, fluid_mesh.geometry.dim - 1, u_f_bc_facets)
-    u_f_bc = dfx.fem.dirichletbc(u_f_bc_func, u_f_bc_dofs)
+    u_f_bc_dofs = dolfinx.fem.locate_dofs_topological(U_f, fluid_mesh.geometry.dim - 1, u_f_bc_facets)
+    u_f_bc = dolfinx.fem.dirichletbc(u_f_bc_func, u_f_bc_dofs)
 
     # Clamp the solid where it meets the fixed obstacle (homogeneous
     # Dirichlet BC for solid displacement and velocity)
 
-    u_s_bc_func = dfx.fem.Function(U_s)
+    u_s_bc_func = dolfinx.fem.Function(U_s)
     u_s_bc_func.x.array[:] = 0.0
-    v_s_bc_func = dfx.fem.Function(V_s)
+    v_s_bc_func = dolfinx.fem.Function(V_s)
     v_s_bc_func.x.array[:] = 0.0
     solid_obstacle_facets = solid_facet_tags.find(PHYSICAL_MARKERS["solid_obstacle_interface"])
-    u_s_bc_dofs = dfx.fem.locate_dofs_topological(U_s, solid_mesh.geometry.dim - 1, solid_obstacle_facets)
-    v_s_bc_dofs = dfx.fem.locate_dofs_topological(V_s, solid_mesh.geometry.dim - 1, solid_obstacle_facets)
-    u_s_bc = dfx.fem.dirichletbc(u_s_bc_func, u_s_bc_dofs)
-    v_s_bc = dfx.fem.dirichletbc(v_s_bc_func, v_s_bc_dofs)
+    u_s_bc_dofs = dolfinx.fem.locate_dofs_topological(U_s, solid_mesh.geometry.dim - 1, solid_obstacle_facets)
+    v_s_bc_dofs = dolfinx.fem.locate_dofs_topological(V_s, solid_mesh.geometry.dim - 1, solid_obstacle_facets)
+    u_s_bc = dolfinx.fem.dirichletbc(u_s_bc_func, u_s_bc_dofs)
+    v_s_bc = dolfinx.fem.dirichletbc(v_s_bc_func, v_s_bc_dofs)
 
     # Collect Dirichlet boundary conditions
 
@@ -294,10 +382,12 @@ def solve(
         F = ufl.Identity(mesh.geometry.dim) + ufl.grad(u_f)
         J = ufl.det(F)
 
-        alpha_u0 = dfx.fem.Constant(mesh, 1e-9)
+        alpha_u0 = dolfinx.fem.Constant(mesh, 1e-9)
         alpha_u = alpha_u0
 
-        residual = ufl.inner(alpha_u * ufl.grad(u_f), ufl.grad(du_f)) * dx_fluid
+        # Of the displacement since the start state with move_reference_domain
+        u_mesh = u_f - u_f_ref if move_reference_domain else u_f
+        residual = ufl.inner(alpha_u * ufl.grad(u_mesh), ufl.grad(du_f)) * dx_fluid
 
         residual += ufl.div(J * ufl.inv(F) * v_f) * dp * dx_fluid
 
@@ -356,6 +446,8 @@ def solve(
     residual -= ufl.inner(dlambda_v, v_s) * ds_interface_solid
 
     residual_blocked = ufl.extract_blocks(residual)
+    # Cap the quadrature degree before the Jacobian is derived from the residual, so that it keeps the cap.
+    residual_blocked = [cap_quadrature_degree(form, max_quadrature_degree) for form in residual_blocked]
 
     # Set up checkpointing
     #
@@ -374,102 +466,75 @@ def solve(
     # u_f anyway, and its effect on the flow through the mesh velocity
     # (u_f - u_f_old) / dt is included in those < 1e-9 changes in v_f and p;
     # drag, lift and tip displacement QoIs are unchanged
-    # (notes/checkpointing/implementation-log.md).
+    # (32bd021:notes/checkpointing/implementation-log.md).
 
-    from xfsi_solver.tools.checkpoint import Checkpointer, restart_output_path, truncate_qoi_file
-
-    checkpointed = [u_f, v_f, u_s, v_s, p]
+    # The checkpoints of a run with move_reference_domain also hold u_f_ref, which a restart reads
+    # back; a run from another run's state takes u_f_ref from u_f instead.
+    state = [u_f, v_f, u_s, v_s, p]
+    checkpointed = [*state, u_f_ref] if move_reference_domain else state
     output_path_solid = output_path.replace(".bp", "_solid.bp")
 
     # (t, step) are the time and number of completed steps of the current state
-    t = t0
-    step = 0
-    checkpointer = None
-    if checkpoint_dir is not None:
-        checkpointer = Checkpointer(
-            checkpoint_dir, mesh, submeshes=[(fluid_mesh, fluid_cell_map), (solid_mesh, solid_cell_map)]
-        )
-    if restart:
-        t, step = checkpointer.read(checkpointed, dt_val)
-        output_path = restart_output_path(output_path, t)
-        output_path_solid = restart_output_path(output_path_solid, t)
-        output_path_p = restart_output_path(output_path_p, t)
-        if comm.rank == 0:
-            print(
-                f"Restarting from {checkpoint_dir} at {t = :.4f} ({step = }), "
-                f"writing VTX output to {output_path}, {output_path_solid} and {output_path_p}"
-            )
-    elif checkpoint_every is not None:
-        checkpointer.clear()
+    t, step, checkpointer, (output_path, output_path_solid, output_path_p) = load_start_state(
+        mesh,
+        checkpointed if restart else state,
+        t0=t0,
+        T=T,
+        dt=dt_val,
+        num_steps=num_steps,
+        restart=restart,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_every=checkpoint_every,
+        initial_state_dir=initial_state_dir,
+        submeshes=[(fluid_mesh, fluid_cell_map), (solid_mesh, solid_cell_map)],
+        output_paths=[output_path, output_path_solid, output_path_p],
+        write_vtx=vtx_save_every is not None,
+    )
+    if move_reference_domain and not restart:
+        u_f_ref.x.array[:] = u_f.x.array
 
     # Set up output
 
-    policy = dfx.io.VTXMeshPolicy.reuse
-    writer = dfx.io.VTXWriter(comm, output_path, [u_f, v_f], mesh_policy=policy, engine="BP4")
-    writer_solid = dfx.io.VTXWriter(comm, output_path_solid, [u_s, v_s], mesh_policy=policy, engine="BP4")
-    writer_p = dfx.io.VTXWriter(comm, output_path_p, [p], mesh_policy=policy, engine="BP4")
+    writers = []
+    if vtx_save_every is not None:
+        policy = dolfinx.io.VTXMeshPolicy.reuse
+        writers = [
+            dolfinx.io.VTXWriter(comm, output_path, [u_f, v_f], mesh_policy=policy, engine="BP4"),
+            dolfinx.io.VTXWriter(comm, output_path_solid, [u_s, v_s], mesh_policy=policy, engine="BP4"),
+            dolfinx.io.VTXWriter(comm, output_path_p, [p], mesh_policy=policy, engine="BP4"),
+        ]
 
-    dm_loc_size = U_s.dofmap.index_map.size_local
-    spot = np.array([0.6, 0.2, 0.0], dtype=np.float64)
-    spot_dof_cand = np.flatnonzero(
-        np.all(np.isclose(U_s.tabulate_dof_coordinates()[:dm_loc_size, :], spot, atol=1e-6), axis=1)
+    # Quantities of interest: the displacement at the tip of the structure, the drag and lift on
+    # the obstacle and on the fluid side of the solid-fluid interface, and the violation of the
+    # interface continuity, which the Lagrange multipliers should keep close to zero.
+    spot_dof = find_point_dof(U_s, np.array([0.6, 0.2, 0.0], dtype=np.float64))
+    drag_forms, lift_forms = drag_lift_forms(
+        mesh,
+        u_f,
+        v_f,
+        p,
+        nu_f,
+        rho_f,
+        [ds(PHYSICAL_MARKERS["obstacle"]), ds_interface_fluid],
+        entity_maps,
+        max_quadrature_degree=max_quadrature_degree,
     )
-    spot_dof = spot_dof_cand[0] if len(spot_dof_cand) > 0 else None
-    assert comm.allreduce(len(spot_dof_cand), op=MPI.SUM) == 1, "None or multiple dofs found for measurement point"
-
-    loc_u_spot = np.zeros(2, dtype=np.float64)
-
-    normal = ufl.FacetNormal(mesh)
-    e_x = dfx.fem.Constant(mesh, (-1.0, 0.0))
-    e_y = dfx.fem.Constant(mesh, (0.0, 1.0))
-    F = ufl.Identity(2) + ufl.grad(u_f)
-    transformed_normal = ufl.dot(ufl.inv(F.T), normal)
-
-    drag_form_obstacle = (
-        ufl.dot(ufl.dot(Fluid.NS(u_f, v_f, p, nu_f, rho_f), transformed_normal), e_x)
-        * ufl.det(F)
-        * ds(PHYSICAL_MARKERS["obstacle"])
-    )
-    lift_form_obstacle = (
-        ufl.dot(ufl.dot(Fluid.NS(u_f, v_f, p, nu_f, rho_f), transformed_normal), e_y)
-        * ufl.det(F)
-        * ds(PHYSICAL_MARKERS["obstacle"])
+    continuity_u_form, continuity_v_form = interface_gap_forms(
+        u_f, u_s, v_f, v_s, fluid_side, solid_side, dS_interface, entity_maps
     )
 
-    drag_form_interface = (
-        ufl.dot(ufl.dot(Fluid.NS(u_f, v_f, p, nu_f, rho_f), transformed_normal), e_x) * ufl.det(F) * ds_interface_fluid
-    )
-    lift_form_interface = (
-        ufl.dot(ufl.dot(Fluid.NS(u_f, v_f, p, nu_f, rho_f), transformed_normal), e_y) * ufl.det(F) * ds_interface_fluid
-    )
+    def write_output(t, step):
+        """Write the QoI row, and every vtx_save_every steps the VTX snapshot, of the state at time t."""
+        if vtx_save_every is not None and step % vtx_save_every == 0:
+            for writer in writers:
+                writer.write(t)
 
-    drag_form_obstacle = dfx.fem.form(drag_form_obstacle, entity_maps=entity_maps)
-    drag_form_interface = dfx.fem.form(drag_form_interface, entity_maps=entity_maps)
-    lift_form_obstacle = dfx.fem.form(lift_form_obstacle, entity_maps=entity_maps)
-    lift_form_interface = dfx.fem.form(lift_form_interface, entity_maps=entity_maps)
-
-    # QOI: L2 norm of the interface continuity violation u_f - u_s / v_f - v_s.
-    # Should stay close to zero (up to solver tolerance) if the Lagrange
-    # multiplier coupling is enforcing continuity correctly.
-
-    u_gap = u_f(fluid_side) - u_s(solid_side)
-    v_gap = v_f(fluid_side) - v_s(solid_side)
-    continuity_u_form = dfx.fem.form(ufl.inner(u_gap, u_gap) * dS_interface, entity_maps=entity_maps)
-    continuity_v_form = dfx.fem.form(ufl.inner(v_gap, v_gap) * dS_interface, entity_maps=entity_maps)
-
-    if comm.rank == 0:
-        Path(qoi_path).parent.mkdir(parents=True, exist_ok=True)
-        if restart and Path(qoi_path).exists():
-            truncate_qoi_file(qoi_path, t, dt_val)
-        else:
-            with open(qoi_path, "wb") as f:
-                np.savetxt(
-                    f,
-                    [],
-                    fmt="%.6e",
-                    delimiter="\t",
-                    header="t\tdrag\tlift\tA_x\tA_y\tinterface_u_gap\tinterface_v_gap",
-                )
+        u_spot = point_value(u_s, spot_dof)
+        drag = assemble_force(drag_forms, comm)
+        lift = assemble_force(lift_forms, comm)
+        interface_u_gap = assemble_gap_norm(continuity_u_form, comm)
+        interface_v_gap = assemble_gap_norm(continuity_v_form, comm)
+        append_qoi_row(qoi_path, comm, t, drag, lift, u_spot, interface_u_gap, interface_v_gap)
 
     # Set up solver
 
@@ -477,12 +542,12 @@ def solve(
     atol = 1.0e-7
     rtol = 1.0e-12
 
-    problem = dfx.fem.petsc.NonlinearProblem(
+    problem = dolfinx.fem.petsc.NonlinearProblem(
         residual_blocked,
         [u_f, v_f, u_s, v_s, p, lambda_u, lambda_v],
         bcs=bcs,
         entity_maps=entity_maps,
-        petsc_options_prefix="fsi2_harm_lg_",
+        petsc_options_prefix="fsi2_harmonic_lagrange_",
         petsc_options={
             "ksp_type": "preonly",
             "pc_type": "lu",
@@ -493,33 +558,20 @@ def solve(
             "snes_rtol": rtol,
             "snes_error_if_not_converged": False,
             "ksp_error_if_not_converged": False,
-            "snes_monitor": None,
+            **({"snes_converged_reason": None} if snes_converged_reason_on else {}),
         },
     )
 
     b_vec, *_ = problem.solver.getFunction()
 
-    def write_output(t, step):
-        """Write the QoI row, and every save_every steps the VTX snapshot, of the state at time t."""
-        if step % save_every == 0:
-            writer.write(t)
-            writer_solid.write(t)
-            writer_p.write(t)
-
-        loc_u_spot[:] = u_s.x.array[2 * spot_dof : 2 * (spot_dof + 1)] if spot_dof is not None else 0.0
-        u_spot = comm.reduce(loc_u_spot, op=MPI.SUM, root=0)
-        drag = comm.reduce(dfx.fem.assemble_scalar(drag_form_obstacle) + dfx.fem.assemble_scalar(drag_form_interface))
-        lift = comm.reduce(dfx.fem.assemble_scalar(lift_form_obstacle) + dfx.fem.assemble_scalar(lift_form_interface))
-        interface_u_gap = comm.reduce(dfx.fem.assemble_scalar(continuity_u_form))
-        interface_v_gap = comm.reduce(dfx.fem.assemble_scalar(continuity_v_form))
-        if comm.rank == 0:
-            interface_u_gap = np.sqrt(max(interface_u_gap, 0.0))
-            interface_v_gap = np.sqrt(max(interface_v_gap, 0.0))
-            with open(qoi_path, "ab") as f:
-                np.savetxt(f, [[t, drag, lift, *u_spot, interface_u_gap, interface_v_gap]], fmt="%.6e", delimiter="\t")
+    init_qoi_file(qoi_path, comm, restart, t, dt_val, header=LAGRANGE_QOI_HEADER)
 
     if not restart:
         write_output(t, step)
+
+    if mesh.comm.rank == 0:
+        print("", flush=True)
+    mesh.comm.barrier()
 
     first_step = step
     start = timer()
@@ -545,23 +597,23 @@ def solve(
             print(f"{converged = }", end="\n")
             sys.stdout.flush()
 
-        check_converged(problem, f"t = {t:.4f}", writers=[writer, writer_solid, writer_p])
+        check_converged(problem, f"t = {t:.4f}", writers=writers)
 
         step += 1
         write_output(t, step)
 
         if checkpoint_every is not None and step % checkpoint_every == 0:
-            checkpointer.write(checkpointed, t, step, dt_val)
+            checkpointer.write(checkpointed, t, step, dt_val, t0)
 
     end = timer()
     if comm.rank == 0:
         print(f"\n{comm.size = }")
         print(f"Elapsed time: {end - start:.3f} s")
         print(f"Time per step: {(end - start) / max(step - first_step, 1):.3f} s")
+        print(f"\nSolver setup:\n  Quadrature degree: {quadrature_description(max_quadrature_degree)}")
 
-    writer.close()
-    writer_solid.close()
-    writer_p.close()
+    for writer in writers:
+        writer.close()
 
     return
 
@@ -571,19 +623,44 @@ def main():
 
     parser = argparse.ArgumentParser()
     parser.add_argument("--restart", action="store_true", help="continue from the latest checkpoint")
+    parser.add_argument("--initial-state-dir", help="start from the latest checkpoint of another run in this directory")
+    parser.add_argument(
+        "--move-reference-domain",
+        action="store_true",
+        help="measure the mesh motion against the start state; pass it again on a restart",
+    )
     args = parser.parse_args()
 
+    mesh_path = "data/meshes/fsi2/mesh_sec.xdmf"
+    T = 15.0
+    dt_val = 0.0025
+    output_path = "output/pv/fsi2_harmonic_lagrange.bp"
+    output_path_p = "output/pv/fsi2_harmonic_lagrange_p.bp"
+    qoi_path = "output/qoi/fsi2_harmonic_lagrange.txt"
+    checkpoint_dir = "output/checkpoints/fsi2_harmonic_lagrange"
+    checkpoint_every = 100
+    vtx_save_every = 8
+    max_quadrature_degree = None  # Default None, no cap.
+    restart = args.restart
+    initial_state_dir = args.initial_state_dir
     solve(
-        mesh_path="data/meshes/fsi2/mesh_sec.xdmf",
-        T=15.0,
-        dt_val=0.0025,
-        output_path="output/pv/fsi2_harm_lg.bp",
-        output_path_p="output/pv/fsi2_harm_lg_p.bp",
-        qoi_path="output/qoi/fsi2_harm_lg_qoi.txt",
-        checkpoint_dir="output/checkpoints/fsi2_harm_lg",
-        checkpoint_every=100,
-        restart=args.restart,
+        mesh_path=mesh_path,
+        T=T,
+        dt_val=dt_val,
+        output_path=output_path,
+        output_path_p=output_path_p,
+        qoi_path=qoi_path,
+        checkpoint_dir=checkpoint_dir,
+        checkpoint_every=checkpoint_every,
+        vtx_save_every=vtx_save_every,
+        max_quadrature_degree=max_quadrature_degree,
+        restart=restart,
+        initial_state_dir=initial_state_dir,
+        move_reference_domain=args.move_reference_domain,
     )
+
+    if comm.rank == 0:
+        plot_run_qois(qoi_path, T, qoi_labels=LAGRANGE_QOI_LABELS)
 
 
 if __name__ == "__main__":

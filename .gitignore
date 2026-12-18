@@ -4,17 +4,21 @@ __pycache__/
 *.h5
 *.xdmf
 *.bp
+*.vtkhdf
 
 output/
 data/
 figures/
+references/
 
 *.pdf
 *.png
+*_vsc.md
 
 .claude
-offline_docs
+.vscode
 
 *.egg-info/
 .pytest_cache/
 .ruff_cache/
+.venv/

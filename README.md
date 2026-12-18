@@ -1,147 +1,127 @@
 # FEniCSx FSI Solver
-This repository contains a ``FEniCSx``-implementaion of a fully monolithic arbitrary Lagrangian-Eulerian 
-fluid-structure interaction solver verified on the FSI2 benchmark by Turek and Hron, 2006.
 
-The solver is compatible with both triangular and quadrilateral meshes and different choices of elements, 
-for instance ``P2-P2-P1``, ``Q2-Q2-Q1``, ``Q2-Q2-DG1``, or ``Q2-Q2-DPC1``.
+A monolithic arbitrary Lagrangian-Eulerian (ALE) fluid-structure interaction solver built on
+[FEniCSx](https://fenicsproject.org/) (dolfinx), for 2D and 3D problems in parallel with MPI.
 
-The code is licensed under an MIT-license found in ``LICENSE``. Certain functionalities are modifications 
-of code authored by Jørgen S. Dokken, licensing and copyright information for this code is given in the 
-relevant files.
+![Tip y-displacement over time on the FSI2 benchmark, harmonic and biharmonic mesh motion against the reference values](docs/figures/y-disp.svg)
 
-![Tip y-displacement over time: harmonic vs biharmonic mesh motion, compared against the FSI2 benchmark reference values](output/figures/y-disp.svg)
+## Capabilities
 
-## Formulation
+- **Formulation.** Fully monolithic ALE in velocity-pressure form. The solid displacement is eliminated through
+  the time scheme, so Newton's method solves for the velocity and pressure only. Time stepping is shifted
+  Crank-Nicolson, second order on a moving mesh.
+- **Models.** Navier-Stokes or Stokes fluid; St. Venant-Kirchhoff, compressible three-term Mooney-Rivlin or
+  incompressible Mooney-Rivlin solid.
+- **Mesh motion.** Harmonic, biharmonic (mixed form) or biharmonic (C0 interior penalty) extension, factorized
+  once per run.
+- **Discretization.** Triangles, quadrilaterals, tetrahedra and hexahedra, with any dolfinx element, e.g.
+  `P2-P2-P1` or `Q2-Q2-DPC1`. The pressure lives on a submesh of the fluid.
+- **Linear solvers.** MUMPS LU, or FGMRES with a block Schur complement preconditioner (AMG on the velocity and
+  pressure blocks, optionally an exact solve on the solid velocity). Customizable with PETSc options.
+- **Newton.** Jacobian reuse across iterations and time steps, a displacement predictor, optional interface
+  ALE terms in the Jacobian, separate momentum and mass tolerances, and a cap on the quadrature degree.
+- **I/O.** Restart checkpoints (on any number of ranks), snapshots, starting from another run's state, and
+  output in VTKHDF for ParaView. Quantities of interest are written each step, with a det(F) check that stops the
+  run if the solid or the fluid mesh inverts.
 
-The monolithic FSI equations and their one-step-theta time discretization are based on the exposition in:
+## Benchmarks
 
-> T. Wick, "Fluid-structure interactions using different mesh motion techniques," *Computers & Structures*,
-> vol. 89, no. 13-14, pp. 1456-1467, 2011. https://doi.org/10.1016/j.compstruc.2011.02.019
+| Benchmark | Solver |
+|---|---|
+| FSI2, Turek & Hron (2006) | `fsi2_simplified` |
+| FSI2 with an incompressible Mooney-Rivlin solid | `fsi2_incompressible` |
+| 3D elastic beam in a channel, Failer & Richter (2020) | `threeDfsi_simplified` |
+| Moving-domain Taylor-Green vortex, Kjeldsberg et al. (2023) | `FSIForms` (fluid part) |
 
-As in that paper, the weak-form residual is assembled from terms grouped into four categories: time
-derivative terms, pressure terms, terms that must be treated fully implicitly, and the remaining
-(theta-weighted) terms. In code, these are the ``A_T(...)``, ``A_P(...)``, ``A_I(...)``, and ``A_E(...)``
-functions defined in each monolithic solver (e.g. ``src/xfsi_solver/solvers/fsi2_harmonic.py``).
+The CSM, CFD and FSI1-3 tests of Turek & Hron (2006) can be run and compared with published values with the
+scripts in `xfsi_solver.component_benchmarks`.
 
-The time-discretization of monolithic fluid-structure interaction problems is complicated by, amongst other things, stability issues and discretization of terms like
+## Using the library
 
-\[
-(J(u) \partial_t v, \phi)_{L^2} \tag{1}
-\]
-where 
-\[
-\mathrm{F}(u) = \mathrm{Id} + \nabla u, J(u) = \mathrm{det}(\mathrm{F}(u)).
-\]
+A solver is assembled from the pieces in `xfsi_solver.fsi`. The FSI2 benchmark, as in
+`xfsi_solver.solvers.fsi2_simplified`:
 
-The value of \(J(u)\) when approximating (1) can be chosen in different ways. Following the paper by Wick, we approximate (1) by the midpoint treatment
+```python
+from xfsi_solver.benchmarks import channel
+from xfsi_solver.fsi.displacement import DisplacementUpdate
+from xfsi_solver.fsi.fields import FSIFields
+from xfsi_solver.fsi.forms import FSIForms, NavierStokes, StVenantKirchhoff
+from xfsi_solver.fsi.newton import FSINewtonSolver, NewtonOptions
+from xfsi_solver.fsi.time_loop import RunOptions, run_time_loop
+from xfsi_solver.mesh_motion import biharmonic_mixed_mesh_motion
+from xfsi_solver.petsc_options.fsi2d import DEFAULT_DIRECT_SOLVER_OPTIONS
 
-\[
-(J(\bar u) (v^n - v^{n-1}) / \mathrm d t, \phi)_{L^2}, \quad \bar{u} = \frac{u^n + u^{n-1}}{2},
-\]
-and handle the other similar terms fully implicitly. Furthermore we use the shifted Crank-Nicolson method for stability and second order accuracy. A comprehensive treatment of time discretization for monolithic fluid-structure interaction is found in:
+dt, theta = 0.0025, 0.5 + 0.0025
+run = RunOptions(T=15.0, dt=dt, output_path="output/pv/fsi2.vtkhdf", qoi_path="output/qoi/fsi2.txt",
+                 output_every=40, checkpoint_dir="output/checkpoints/fsi2", checkpoint_every=400)
 
-> T. Richter, *Fluid-structure Interactions: Models, Analysis and Finite Elements*, Lecture Notes in
-> Computational Science and Engineering, vol. 118, Springer, Cham, 2017, Section 5.1.2.
-> https://doi.org/10.1007/978-3-319-63970-3
+domain = channel.read_domain("data/meshes/fsi2/mesh_sec.xdmf")
+forms = FSIForms(domain.mesh, fluid=NavierStokes(rho=1e3, nu=1e-3),
+                 solid=StVenantKirchhoff(rho=1e4, mu=5e5, lambda_=2e6), dt=dt, theta=theta)
+elements = {"U": ("P", 2, (2,)), "V": ("P", 2, (2,)), "P": ("P", 1)}
+fields = FSIFields.create(domain, elements, forms.unknowns)
+
+inflow = channel.VelocityBCs(domain, fields.V, channel.FSI2Inflow(U_bar=1.0, H=0.41))
+displacements = DisplacementUpdate(domain, fields, channel.solid_bcs(domain, fields.U_s), theta, dt,
+                                   mesh_motion_type=biharmonic_mixed_mesh_motion)
+newton = FSINewtonSolver(domain, fields, forms, forms.build_residual(fields, domain), inflow.bcs,
+                         displacements, DEFAULT_DIRECT_SOLVER_OPTIONS, NewtonOptions())
+qois = channel.ChannelQoIs(domain, fields, forms, channel.FSI2_POINT, None)
+
+stats = run_time_loop(domain, fields, forms, displacements, newton, qois, run, before_step=inflow.update)
+```
+
+| Piece | Role |
+|---|---|
+| `FSIDomain` | Parent mesh with fluid and solid submeshes and the measures of the forms. Build it from any tagged mesh with `FSIDomain.from_meshtags(mesh, cell_tags, facet_tags, fluid_tag=..., solid_tag=..., interface_tag=...)`. |
+| `FSIFields` | Function spaces and functions for the given elements. |
+| `FSIForms` | The residual of one time step, from a fluid and a solid model (`xfsi_solver.fsi.models`). |
+| `DisplacementUpdate` | Sets the solid and mesh displacements from the velocity, with a mesh motion from `xfsi_solver.mesh_motion`. |
+| `FSINewtonSolver`, `NewtonOptions` | Newton's method for one time step, with PETSc options from `xfsi_solver.petsc_options`. |
+| `RunOptions`, `run_time_loop` | Time loop, output, checkpoints, restarts and QoIs. |
+
+For a new geometry, replace `xfsi_solver.benchmarks.channel` with your own markers, boundary conditions and a
+subclass of `xfsi_solver.fsi.time_loop.QoIs`.
+
+The ready-made solvers run directly, e.g. on 8 ranks:
+
+```bash
+mpiexec -n 8 python -m xfsi_solver.solvers.fsi2_simplified            # FSI2
+mpiexec -n 8 python -m xfsi_solver.solvers.fsi2_simplified --restart  # continue from the latest checkpoint
+```
+
+Meshes are generated with the scripts in `xfsi_solver.scripts` (`create_mesh_FSI2`, `create_mesh_FSI3D`).
 
 ## Installation
 
-The non-Python dependencies (``fenics-dolfinx``, ``mpich``, ``gmsh``, ``adios2``, ``scifem``, ...) are
-conda-only and are managed through ``environment.yml``. Create the ``xfsi_solver`` conda environment and
-install this package into it in editable mode:
+The dependencies come from conda (`environment.yml`); a few packages not yet on conda-forge are in
+`requirements-pip.txt`.
 
 ```bash
-conda env create -n xfsi_solver -f environment.yml
-conda run -n xfsi_solver pip install -e ".[dev]"
+conda env create -n fenicsx-env -f environment.yml
+conda run -n fenicsx-env pip install --no-deps -r requirements-pip.txt
 ```
 
-## Running the tests
-
-``data/`` is gitignored, so the coarse meshes the test suite runs on don't ship with the repo and must be
-generated locally first:
+Then install the package into a virtualenv on top of that environment:
 
 ```bash
-conda run --no-capture-output -n xfsi_solver python -m xfsi_solver.scripts.create_test_meshes
+~/miniforge3/envs/fenicsx-env/bin/python -m venv --clear --system-site-packages .venv
+.venv/bin/pip install --no-deps -e .
 ```
 
-Then run the tests:
+Adjust the path to your conda installation (`conda run -n fenicsx-env which python`). Use it with
+`conda activate fenicsx-env && source .venv/bin/activate`, or prefix commands with
+`conda run --no-capture-output -n fenicsx-env .venv/bin/python`.
+
+## Tests
 
 ```bash
-conda run --no-capture-output -n xfsi_solver pytest
+python -m xfsi_solver.scripts.create_test_meshes   # once, writes the coarse meshes to data/
+python -m pytest                                   # the 3D runs, marked slow, are left out
+python -m pytest -m slow                           # only the slow tests
 ```
 
-Note the ``--no-capture-output`` flag: without it, ``conda run`` buffers the whole test run's output and
-only prints it once every test has finished, instead of showing progress (including which test is
-currently running) as it happens.
+## License
 
-Set ``XFSI_KEEP_TEST_OUTPUT=1`` to keep each test's solver output under ``output/test/`` for inspection
-(e.g. in ParaView/PyVista) instead of discarding it after the run.
-
-## Running a solver
-
-``src/xfsi_solver/component_solvers/`` and ``src/xfsi_solver/solvers/`` serve different purposes.
-``component_solvers`` holds the single-physics/single-component solvers (e.g. just the fluid, just the
-solid, just the mesh motion) that were used to iteratively develop and verify each piece of the coupled
-FSI problem in isolation. ``solvers`` holds the fully monolithic, coupled FSI solvers — the intended
-products of this project.
-
-Each solver in either directory exposes a ``solve(...)`` function and a ``main()`` that calls it with
-example arguments. Run one directly as a module, from the repository root:
-
-```bash
-conda run --no-capture-output -n xfsi_solver python -m xfsi_solver.solvers.fsi2_harmonic
-```
-
-Some solvers expect mesh/reference data to already exist under ``data/`` (generated via the scripts in
-``src/xfsi_solver/scripts/``) before they can run.
-
-## Checkpointing and restarts
-
-The monolithic FSI2 solvers in ``src/xfsi_solver/solvers/`` (all except ``dfg_2d_3``) save restart checkpoints (via
-[io4dolfinx](https://jsdokken.com/io4dolfinx/)) when ``solve`` is given ``checkpoint_dir`` and ``checkpoint_every``
-(in time steps). Their ``main()`` checkpoints to ``output/checkpoints/<run name>`` every 100 steps. To continue a
-stopped or crashed run from its latest checkpoint, pass ``restart=True`` or run, for example:
-
-```bash
-conda run --no-capture-output -n xfsi_solver mpiexec -n 24 python -m xfsi_solver.solvers.fsi2_harmonic --restart
-```
-
-A restart can use a different number of MPI ranks than the original run. It drops QoI rows written after the
-checkpoint and appends new ones to the same file. VTX output goes to new ``*_from_t<time>.bp`` files, since VTX
-files can't be appended to. ``fsi2_harmonic_lagrange`` doesn't checkpoint its interface Lagrange multipliers, which
-restart from zero. See ``notes/checkpointing/implementation-log.md`` for design details.
-
-## Reference data
-
-``plot_qois.py`` compares solver output against the published FSI2 benchmark reference values, which
-aren't included in this repository. To generate ``data/fsi2_reference.txt``:
-
-1. Download ``ref_fsi2.point`` from the FeatFlow FSI benchmark reference page:
-   https://wwwold.mathematik.tu-dortmund.de/~featflow/en/benchmarks/cfdbenchmarking/fsi_benchmark/fsi_reference.html,
-   and place it at the repository root.
-2. Run:
-   ```bash
-   conda run --no-capture-output -n xfsi_solver python -m xfsi_solver.scripts.prepare_FSI2_reference_values
-   ```
-
-## Solver naming
-
-Solver filenames are built from a base name (the benchmark or physics being solved, e.g. ``fsi2``,
-``dfg_2d_3``, ``navier_stokes``, ``solid_elasticity``) plus suffixes describing how that base problem is
-set up:
-
-- ``static``: a single steady-state solve, instead of a time-stepping loop.
-- ``ALE``: an arbitrary Lagrangian-Eulerian (moving-mesh) formulation.
-- ``mm``: the ALE mesh-motion equation is solved monolithically together with the flow at every time
-  step, instead of being precomputed once for the whole time series and read off a lookup table (as the
-  plain ``_ALE_fsi2`` variant does).
-- ``mm_bih``: like ``mm``, but the mesh motion uses the biharmonic (fourth-order) extension equation from
-  ``biharm.py`` instead of the plain harmonic (Laplace) extension used by ``mm``.
-- ``fullmesh``: interface/traction measures between the fluid and solid subdomains are built directly on
-  the full parent mesh (using dolfinx's ``entity_maps``), instead of on submesh-transferred facet tags.
-- ``diffmesh``: different fields of the same coupled problem are defined on *different* meshes, instead
-  of all sharing one mesh. For example, in ``fsi2_harmonic.py`` the pressure function space is defined on
-  the whole mesh (like displacement and velocity), whereas in ``fsi2_harmonic_diffmesh.py`` pressure is
-  defined only on a submesh of the fluid domain — since pressure is only physically meaningful there.
-  ``diffmesh`` variants require dolfinx's mixed-mesh assembly (``entity_maps``) to combine forms whose
-  fields live on different meshes.
+MIT, see `LICENSE`. Parts of the code are modified from code by Jørgen S. Dokken; their licensing and copyright
+are given in the relevant files.
