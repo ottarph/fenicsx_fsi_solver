@@ -26,12 +26,12 @@ A monolithic arbitrary Lagrangian-Eulerian (ALE) fluid-structure interaction sol
 
 ## Benchmarks
 
-| Benchmark | Solver | Result |
-|---|---|---|
-| FSI2, Turek & Hron (2006) | `fsi2_simplified` | Periodic state reached; means and amplitudes of drag, lift and tip displacement within 2-9% of the reference values. |
-| FSI2 with an incompressible Mooney-Rivlin solid | `fsi2_incompressible` | Second order in time for the tip displacement. |
-| 3D elastic beam in a channel, Failer & Richter (2020) | `threeDfsi_simplified` | Fine mesh, dt down to 0.001: mean drag 181 against the reference 185.5. |
-| Moving-domain Taylor-Green vortex, Kjeldsberg et al. (2023) | `FSIForms` (fluid part) | Optimal spatial rates (Q2-Q1 and Q2-DPC1), second order in time. |
+| Benchmark | Solver |
+|---|---|
+| FSI2, Turek & Hron (2006) | `fsi2_simplified` |
+| FSI2 with an incompressible Mooney-Rivlin solid | `fsi2_incompressible` |
+| 3D elastic beam in a channel, Failer & Richter (2020) | `threeDfsi_simplified` |
+| Moving-domain Taylor-Green vortex, Kjeldsberg et al. (2023) | `FSIForms` (fluid part) |
 
 The CSM, CFD and FSI1-3 tests of Turek & Hron (2006) can be run and compared with published values with the
 scripts in `xfsi_solver.component_benchmarks`.
