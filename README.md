@@ -17,7 +17,7 @@ A monolithic arbitrary Lagrangian-Eulerian (ALE) fluid-structure interaction sol
 - **Discretization.** Triangles, quadrilaterals, tetrahedra and hexahedra, with any dolfinx element, e.g.
   `P2-P2-P1` or `Q2-Q2-DPC1`. The pressure lives on a submesh of the fluid.
 - **Linear solvers.** MUMPS LU, or FGMRES with a block Schur complement preconditioner (AMG on the velocity and
-  pressure blocks, optionally an exact solve on the solid velocity).
+  pressure blocks, optionally an exact solve on the solid velocity). Customizable with PETSc options.
 - **Newton.** Jacobian reuse across iterations and time steps, a displacement predictor, optional interface
   ALE terms in the Jacobian, separate momentum and mass tolerances, and a cap on the quadrature degree.
 - **I/O.** Restart checkpoints (on any number of ranks), snapshots, starting from another run's state, and
