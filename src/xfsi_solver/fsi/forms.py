@@ -128,8 +128,13 @@ class FSIForms:
         geometry = self.theta * _cofactor(u_f) + (1.0 - self.theta) * _cofactor(u_f_old)
         return -p * ufl.inner(geometry, ufl.grad(self.dv)) * self.dx_fluid
 
-    def build_residual(self, v, v_old, p, u_f, u_f_old, u_s_old):
-        """Return the residual of one theta-scheme time step, with u_s condensed out.
+    def build_residual(self, v, v_old, p, u_f, u_f_old, u_s_old, u_s=None):
+        """Return the residual of one theta-scheme time step.
+
+        With ``u_s=None``, the default, u_s is condensed out: the solid stress is that of u_s_old + dt *
+        ((1 - theta) * v_old + theta * v). With ``u_s`` given, the solid stress is that of ``u_s``, for a
+        caller that keeps the displacement as an unknown and imposes the same kinematic relation itself, so
+        that both give the same solution.
 
         The momentum equation is multiplied by dt; the mass equation A_I is not.
         """
@@ -142,8 +147,9 @@ class FSIForms:
         residual += dt * theta * self.A_E_fluid_viscous(v, u_f)
         residual += dt * (1.0 - theta) * self.A_E_fluid_viscous(v_old, u_f_old)
 
-        u_s_condensed = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
-        residual += dt * theta * self.A_E_solid(u_s_condensed)
+        if u_s is None:
+            u_s = u_s_old + dt * ((1.0 - theta) * v_old + theta * v)
+        residual += dt * theta * self.A_E_solid(u_s)
         residual += dt * (1.0 - theta) * self.A_E_solid(u_s_old)
 
         return residual
