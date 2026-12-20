@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/bash -l
 # Run the FSI2 benchmark with xfsi_solver.solvers.fsi2_simplified.solve() on one eX3 node.
 #
 #   sbatch jobs/fsi2_simplified.sh
@@ -33,6 +33,16 @@
 # INITIAL_STATE_SNAPSHOT, e.g. t0.4000, a new run starts from that snapshot of INITIAL_STATE_RUN
 # instead of its latest checkpoint.
 #
+# FSI1 and FSI3 run with the same solver, by the solid and inflow parameters of Turek & Hron (2006),
+# Table 12 (xfsi_solver.component_benchmarks.benchmark_parameters); FSI2 is the default:
+#   sbatch --export=ALL,RUN_NAME=fsi3_fine,MESH=/home/hellanottar/code/xfsi_solver/data/meshes/fsi2/mesh_fine_sec.xdmf,RHO_S=1.0e3,MU_S=2.0e6,U_BAR=2.0,DT=0.001,T=20.0,REFERENCE=None jobs/fsi2_simplified.sh
+# REFERENCE is the reference file of the QoI plots, data/fsi2_reference.txt by default; None for none
+# (FSI1 and FSI3 have no reference time series).
+#
+# PREDICT_DISPLACEMENTS and INTERFACE_ALE are the solver's options of the same names; with
+# INTERFACE_ALE=True the interface ALE blocks are integrated with quadrature degree 2 on the
+# momentum rows only, as in the solver's main().
+#
 # Each run gets its own directory, RUN_DIR, which holds the QoIs, the Newton log (one row per
 # Newton iterate, see xfsi_solver.tools.newton_log), checkpoints, snapshots, the VTKHDF output for
 # ParaView (every OUTPUT_EVERY steps; None for none), QoI plots and a record of the code version and
@@ -44,6 +54,12 @@
 #SBATCH --hint=nomultithread
 #SBATCH -t 0-06:00:00
 #SBATCH -o /home/hellanottar/xfsi/logs/%x_%j.txt
+
+# FEniCSx and PETSc come from the Spack environment fenicsx-v011-25112026, as in jobs/threeDfsi_c0ip.sh,
+# which describes it. Before set -u, since the Spack shell setup may read unset variables
+module use /cm/shared/spack-modules/modulefiles
+module load spack
+spack env activate fenicsx-v011-25112026
 
 set -euo pipefail
 
@@ -65,6 +81,12 @@ GAMMA_REASSEMBLE=${GAMMA_REASSEMBLE:-0.2}
 MAX_QUADRATURE_DEGREE=${MAX_QUADRATURE_DEGREE:-6}
 SOLVER=${SOLVER:-direct}
 RESTART=${RESTART:-False}
+RHO_S=${RHO_S:-1.0e4}
+MU_S=${MU_S:-5.0e5}
+U_BAR=${U_BAR:-1.0}
+PREDICT_DISPLACEMENTS=${PREDICT_DISPLACEMENTS:-True}
+INTERFACE_ALE=${INTERFACE_ALE:-False}
+REFERENCE=${REFERENCE:-\"$REPO/data/fsi2_reference.txt\"}
 
 if [[ ! -f $MESH ]]; then
     echo "Mesh $MESH not found" >&2
@@ -152,6 +174,13 @@ solve(
     max_quadrature_degree=$MAX_QUADRATURE_DEGREE,
     solver_options=$SOLVER_OPTIONS,
     requires_v_sub_IS=$REQUIRES_V_SUB_IS,
+    rho_s=$RHO_S,
+    mu_s=$MU_S,
+    U_bar=$U_BAR,
+    predict_displacements=$PREDICT_DISPLACEMENTS,
+    interface_ale=$INTERFACE_ALE,
+    interface_ale_quadrature_degree=2,
+    interface_ale_rows=("momentum",),
 )
 EOF
 )
@@ -165,7 +194,7 @@ EOF
 } >> run_info.txt
 echo "$PY"
 
-# Plot the QoIs of the whole run (with any earlier restarts) against the FSI2 reference into
+# Plot the QoIs of the whole run (with any earlier restarts) against the REFERENCE into
 # RUN_DIR/figures/<job>. Run serially after the solve, since every rank of the solve would plot.
 PLOT=$(cat <<EOF
 from xfsi_solver.scripts.plot_qois import plot_run_qois
@@ -173,21 +202,23 @@ from xfsi_solver.scripts.plot_qois import plot_run_qois
 plot_run_qois(
     "$RUN_DIR/qoi/$RUN_NAME.txt",
     $T,
-    reference_file="$REPO/data/fsi2_reference.txt",
+    reference_file=$REFERENCE,
     figure_dir="$RUN_DIR/figures/${SLURM_JOB_NAME:-none}_${SLURM_JOB_ID:-none}",
 )
 EOF
 )
 
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
-# Single-node job: let Hydra start the ranks itself instead of through srun
-export HYDRA_BOOTSTRAP=fork
+export PYTHONPATH=$REPO/src${PYTHONPATH:+:$PYTHONPATH}
+# FFCx JIT cache on node-local disk, one per job
+export XDG_CACHE_HOME=/tmp/$USER/fenics-cache-$SLURM_JOB_ID
+export OMPI_MCA_pml=ucx
 
+# srun binds the ranks to the cores Slurm allocated (see jobs/threeDfsi_c0ip.sh)
+#
 # Plot also after a failed solve, to see how far it got, but still let the job fail with it
 status=0
-~/miniforge3/bin/conda run --no-capture-output -n xfsi_solver \
-    mpiexec -n "$SLURM_NTASKS" -bind-to core \
-    python -u -c "$PY" || status=$?
+srun --mpi=pmix --cpu-bind=cores python -u -c "$PY" || status=$?
 
-~/miniforge3/bin/conda run --no-capture-output -n xfsi_solver python -u -c "$PLOT"
+python -u -c "$PLOT"
 exit $status
