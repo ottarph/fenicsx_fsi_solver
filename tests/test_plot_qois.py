@@ -9,8 +9,8 @@ import numpy as np  # noqa: E402
 import pytest  # noqa: E402
 
 from xfsi_solver.scripts.plot_qois import (  # noqa: E402
-    FIGURE_DIR,
     DET_F_QOI_LABELS_3D,
+    FIGURE_DIR,
     FSI2_DET_F_QOI_LABELS,
     FSI2_QOI_LABELS,
     INCOMPRESSIBLE_QOI_LABELS,
