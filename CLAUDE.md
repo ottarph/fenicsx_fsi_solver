@@ -120,7 +120,12 @@ Use FEniCSx to solve fluid-structure interaction problems using the finite eleme
   import dolfinx
   import dolfinx.fem.petsc
   ```
-- Format with `ruff format` (line length 120, set in `pyproject.toml`) before committing.
+- Before committing, sort imports and then format the Python files you changed (line length 120, set in
+  `pyproject.toml`):
+  ```bash
+  conda run --no-capture-output -n fenicsx-env ruff check --select I --fix <files>
+  conda run --no-capture-output -n fenicsx-env ruff format <files>
+  ```
 
 ## Git workflow
 
