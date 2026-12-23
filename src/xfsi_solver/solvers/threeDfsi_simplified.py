@@ -24,6 +24,7 @@ from xfsi_solver.petsc_options.fsi3d import (
 )
 from xfsi_solver.scripts.plot_qois import DET_F_QOI_LABELS_3D, plot_run_qois
 from xfsi_solver.tools import skip_dirichlet_lifting as dirichlet_lifting
+from xfsi_solver.tools.block_convergence import momentum_mass_convergence
 from xfsi_solver.tools.checkpoint import SnapshotWriter, check_start_options, load_start_state, start_time
 from xfsi_solver.tools.convergence import check_converged
 from xfsi_solver.tools.interface_ale import InterfaceALE, check_interface_ale_rows, interface_ale_description
@@ -33,7 +34,6 @@ from xfsi_solver.tools.interface_pressure_traction import (
     interface_pressure_traction_form,
     jacobian_blocks,
 )
-from xfsi_solver.tools.block_convergence import momentum_mass_convergence
 from xfsi_solver.tools.newton_log import NewtonLog, field_blocks
 from xfsi_solver.tools.parameters import lame_lambda, solid_material_coefficients, theta_value
 from xfsi_solver.tools.qoi import (
