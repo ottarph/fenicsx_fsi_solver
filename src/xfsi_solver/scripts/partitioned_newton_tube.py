@@ -1,0 +1,462 @@
+"""Stagnation of the partitioned quasi-Newton method of Fernandez & Moubachir on the straight tube.
+
+M. A. Fernandez and M. Moubachir, "A Newton method using exact Jacobians for solving fluid-structure coupling", INRIA
+RR-5085 (2004), solve R(d) = d - S(F(d)) = 0 for the solid displacement d. F is the ALE fluid solver (P1-bubble/P1,
+implicit Euler, semi-implicit convection, so linear in (u, p)) and S the solid solver (linear elasticity, P1, midpoint
+rule). The tangent problem is solved with GMRES. "exact" keeps the shape derivatives of the fluid, "quasi" drops them.
+With dt = 1e-3 s their quasi-Newton residual stagnates at 2e-7 to 6e-7 in the third time step (figures 11 and 12).
+
+This script reproduces the algorithm with inner solvers of adjustable accuracy. With accurate inner solves quasi-Newton
+converges linearly. It stagnates when the fluid solver starts from its previous solution and tests its residual
+against the right-hand side: once Newton's updates are small the old solution passes the test, the solver does no
+iteration, and R(d) is evaluated with a stale fluid state. Serial, CGS units.
+
+Modes: "trace" runs step 3 without a stopping test, "march" counts the iterations per step at the paper's tolerance
+1e-7, "plot" draws the traces of the given JSON files.
+
+    python partitioned_newton_tube.py trace out.json --fluid-rtol 1e-6 --start warm --pc first
+"""
+
+import argparse
+import json
+
+import basix.ufl
+import dolfinx
+import dolfinx.fem.petsc
+import gmsh
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spl
+import ufl
+from dolfinx.io import gmsh as gmshio
+from mpi4py import MPI
+from petsc4py import PETSc
+from scipy.spatial import cKDTree
+
+RHO, MU, RHOS, E, NU = 1.0, 0.003, 1.2, 3e6, 0.3
+R0, L, H, PIN, TPULSE = 0.5, 5.0, 0.1, 1.3332e4, 3e-3
+
+
+def make_mesh(nc=20, nz=20):
+    gmsh.initialize()
+    gmsh.option.setNumber("General.Terminal", 0)
+    o = gmsh.model.occ
+    a = o.addDisk(0, 0, 0, R0, R0)
+    b = o.addDisk(0, 0, 0, R0 + H, R0 + H)
+    o.fragment([(2, b)], [(2, a)])
+    o.synchronize()
+    s = [t for _, t in gmsh.model.getEntities(2)]
+    s.sort(key=lambda t: o.getMass(2, t))  # annulus area 0.346 < disc 0.785
+    for _, c in gmsh.model.getEntities(1):
+        gmsh.model.mesh.setTransfiniteCurve(c, nc + 1)
+    ext = o.extrude([(2, s[0]), (2, s[1])], 0, 0, L, numElements=[nz])
+    o.synchronize()
+    vols = [t for d, t in ext if d == 3]
+    m = {v: o.getMass(3, v) for v in vols}
+    gmsh.model.addPhysicalGroup(3, [max(m, key=m.get)], 1)
+    gmsh.model.addPhysicalGroup(3, [min(m, key=m.get)], 2)
+    gmsh.model.mesh.generate(3)
+    md = gmshio.model_to_mesh(gmsh.model, MPI.COMM_SELF, 0, gdim=3)
+    gmsh.finalize()
+    f = dolfinx.mesh.create_submesh(md.mesh, 3, md.cell_tags.find(1))[0]
+    s = dolfinx.mesh.create_submesh(md.mesh, 3, md.cell_tags.find(2))[0]
+    return f, s
+
+
+def csr(form):
+    A = dolfinx.fem.petsc.assemble_matrix(form)
+    A.assemble()
+    A.convert("aij")
+    i, j, v = A.getValuesCSR()
+    M = sp.csr_matrix((v.copy(), j.copy(), i.copy()), shape=A.getSize())
+    A.destroy()
+    return M
+
+
+class LU:
+    def __init__(self, A):
+        A = A.tocsr()
+        A.sort_indices()
+        self.M = PETSc.Mat().createAIJ(A.shape, csr=(A.indptr.astype(np.int32), A.indices.astype(np.int32), A.data))
+        self.k = PETSc.KSP().create(PETSc.COMM_SELF)
+        self.k.setOperators(self.M)
+        self.k.setType("preonly")
+        self.k.getPC().setType("lu")
+        self.k.getPC().setFactorSolverType("mumps")
+        self.x, self.b = self.M.createVecs()
+
+    def __del__(self):
+        self.k.destroy()
+        self.M.destroy()
+
+    def __call__(self, r):
+        self.b.array[:] = r
+        self.k.solve(self.b, self.x)
+        return self.x.array.copy()
+
+
+def gmres(op, b, rtol, maxit=200, x0=None, atol=0.0, M=lambda r: r):
+    """Right-preconditioned GMRES, full (no restart); stops at ||r|| <= max(rtol ||b||, atol)."""
+    x0 = np.zeros_like(b) if x0 is None else x0
+    r = b - op(x0) if x0.any() else b.copy()
+    tol = max(rtol * np.linalg.norm(b), atol)
+    be = np.linalg.norm(r)
+    if be <= tol:
+        return x0.copy(), 0
+    V = [r / be]
+    Z = []
+    Hh = np.zeros((maxit + 1, maxit))
+    for j in range(maxit):
+        Z.append(M(V[j]))
+        w = op(Z[j])
+        for _ in range(2):
+            for i in range(j + 1):
+                h = V[i] @ w
+                Hh[i, j] += h
+                w -= h * V[i]
+        Hh[j + 1, j] = np.linalg.norm(w)
+        e = np.zeros(j + 2)
+        e[0] = be
+        y, *_ = np.linalg.lstsq(Hh[: j + 2, : j + 1], e, rcond=None)
+        if np.linalg.norm(e - Hh[: j + 2, : j + 1] @ y) <= tol or Hh[j + 1, j] < 1e-14 * be:
+            break
+        V.append(w / Hh[j + 1, j])
+    return x0 + sum(c * z for c, z in zip(y, Z)), j + 1
+
+
+class FSI:
+    def __init__(self, dt, pin=PIN, fluid_rtol=None, solid_rtol=None, start="cold", pc="step", tp=TPULSE, **mesh):
+        self.pctype, self.tp = pc, tp
+        self.dt, self.pin, self.frtol, self.srtol, self.start = dt, pin, fluid_rtol, solid_rtol, start
+        mf, ms = make_mesh(**mesh)
+        self.mf, self.ms = mf, ms
+        P1, B = basix.ufl.element("P", "tetrahedron", 1), basix.ufl.element("Bubble", "tetrahedron", 4)
+        Pb = basix.ufl.blocked_element(basix.ufl.enriched_element([P1, B]), shape=(3,))
+        W = dolfinx.fem.functionspace(mf, basix.ufl.mixed_element([Pb, P1]))
+        D = dolfinx.fem.functionspace(mf, ("P", 1, (3,)))
+        Ds = dolfinx.fem.functionspace(ms, ("P", 1, (3,)))
+        self.w, self.un, self.d, self.dn = (dolfinx.fem.Function(X) for X in (W, W, D, D))
+        dtc, self.pc = dt, dolfinx.fem.Constant(mf, 0.0)
+        u, p = ufl.split(self.w)
+        un, _ = ufl.split(self.un)
+        v, q = ufl.TestFunctions(W)
+        I = ufl.Identity(3)
+        F = I + ufl.grad(self.d)
+        Fn = I + ufl.grad(self.dn)
+        J, Jn = ufl.det(F), ufl.det(Fn)
+        Fi = ufl.inv(F)
+        G = lambda a: ufl.grad(a) * Fi
+        beta = un - (self.d - self.dn) / dtc
+        sig = -p * I + MU * (G(u) + G(u).T)
+        dx = ufl.dx(mf, metadata={"quadrature_degree": 6})
+        inl = dolfinx.mesh.locate_entities_boundary(mf, 2, lambda x: np.isclose(x[2], 0))
+        ft = dolfinx.mesh.meshtags(mf, 2, np.sort(inl), np.ones(len(inl), np.int32))
+        ds = ufl.Measure("ds", mf, subdomain_data=ft)
+        n = ufl.FacetNormal(mf)
+        Rf = (
+            RHO / dtc * ufl.inner(J * u - Jn * un, v)
+            + RHO * J * ufl.inner(G(u) * beta + u * ufl.tr(G(beta)), v)
+            + J * ufl.inner(sig, G(v))
+            - J * q * ufl.tr(G(u))
+        ) * dx + self.pc * ufl.inner(n, v) * ds(1)
+        fm = dolfinx.fem.form
+        self.fR, self.fA, self.fC = fm(Rf), fm(ufl.derivative(Rf, self.w)), fm(ufl.derivative(Rf, self.d))
+        # numbering: velocity vertex dofs, matched by coordinates to the P1 spaces
+        Xd, Xs = D.tabulate_dof_coordinates(), Ds.tabulate_dof_coordinates()
+        nD = len(Xd)
+        nW = W.dofmap.index_map.size_global * W.dofmap.index_map_bs
+        U = np.zeros((nD, 3), int)
+        nc_ = mf.topology.index_map(3).size_local
+        for k in range(3):
+            dm = W.sub(0).sub(k).dofmap
+            loc = [dm.dof_layout.entity_dofs(0, i)[0] for i in range(4)]
+            lp = [D.dofmap.dof_layout.entity_dofs(0, i)[0] for i in range(4)]
+            for c in range(nc_):
+                cd = dm.cell_dofs(c)
+                U[D.dofmap.cell_dofs(c)[lp], k] = cd[loc]
+        self.U = U
+        r = np.hypot(Xd[:, 0], Xd[:, 1])
+        wall = np.where(r > R0 - 1e-6)[0]
+        dist, js = cKDTree(Xs).query(Xd[wall])
+        assert dist.max() < 1e-9
+        self.Gu = U[wall].ravel()
+        self.Gd = (3 * wall[:, None] + np.arange(3)).ravel()
+        self.Gs = (3 * js[:, None] + np.arange(3)).ravel()
+        self.fr = np.setdiff1d(np.arange(nW), self.Gu)
+        # harmonic extension (zero on inlet and outlet)
+        tr, te = ufl.TrialFunction(D), ufl.TestFunction(D)
+        K = csr(fm(ufl.inner(ufl.grad(tr), ufl.grad(te)) * ufl.dx))
+        ends = np.where((Xd[:, 2] < 1e-9) | (Xd[:, 2] > L - 1e-9))[0]
+        bd = np.union1d(self.Gd, (3 * ends[:, None] + np.arange(3)).ravel())
+        self.Di = np.setdiff1d(np.arange(3 * nD), bd)
+        self.Kii, self.KiG = LU(K[self.Di][:, self.Di]), K[self.Di][:, self.Gd]
+        self.nD = 3 * nD
+        # solid
+        a, b = ufl.TrialFunction(Ds), ufl.TestFunction(Ds)
+        ep = lambda x: ufl.sym(ufl.grad(x))
+        lam, mu = E * NU / (1 + NU) / (1 - 2 * NU), E / 2 / (1 + NU)
+        self.Ms = csr(fm(RHOS * ufl.inner(a, b) * ufl.dx))
+        self.Ks = csr(fm((2 * mu * ufl.inner(ep(a), ep(b)) + lam * ufl.div(a) * ufl.div(b)) * ufl.dx))
+        zs = Xs[:, 2]
+        fs = np.where((zs > 1e-9) & (zs < L - 1e-9))[0]
+        self.sf = (3 * fs[:, None] + np.arange(3)).ravel()
+        self.nS = 3 * len(Xs)
+        self.Xs = Xs
+        self.As = 2 / dt**2 * self.Ms + 0.5 * self.Ks
+        self.Asf = self.As[self.sf][:, self.sf].tocsr()
+        self.Aslu = LU(self.Asf)
+        self.sdiag = 1 / self.Asf.diagonal()
+        self.ds_n = np.zeros(self.nS)
+        self.ws_n = np.zeros(self.nS)
+        self.ws_nm = np.zeros(self.nS)
+        self.t = 0.0
+        self.flog = []
+        self.x_warm = None
+        self.s_warm = None
+        self.lagLU = None
+        print(f"fluid cells {nc_} fluid dofs {nW} solid dofs {self.nS} interface dofs {len(self.Gs)}", flush=True)
+
+    def ext(self, g):
+        d = np.zeros(self.nD)
+        d[self.Gd] = g
+        d[self.Di] = -self.Kii(self.KiG @ g)
+        return d
+
+    def solve_solid(self, rhs, exact, warm=None):
+        """rhs on all solid dofs; returns the full vector (zero on the clamped ends)."""
+        x = np.zeros(self.nS)
+        if exact or self.srtol is None:
+            x[self.sf] = self.Aslu(rhs[self.sf])
+        else:
+            b = rhs[self.sf]
+            x0 = warm[self.sf] if warm is not None else np.zeros(len(b))
+            r = b - self.Asf @ x0
+            tol = self.srtol * np.linalg.norm(b)
+            z = self.sdiag * r
+            p = z.copy()
+            rz = r @ z
+            while np.linalg.norm(r) > tol:
+                Ap = self.Asf @ p
+                al = rz / (p @ Ap)
+                x0 = x0 + al * p
+                r = r - al * Ap
+                z = self.sdiag * r
+                rn = r @ z
+                p = z + rn / rz * p
+                rz = rn
+            x[self.sf] = x0
+        return x
+
+    def fluid(self, ds, exact_solves=False):
+        """Fluid solver F(ds): returns the load on the solid (residual at the interface rows)."""
+        g = ds[self.Gs]
+        self.d.x.array[:] = self.ext(g)
+        ug = (g - self.ds_n[self.Gs]) / self.dt
+        self.w.x.array[:] = 0
+        b0 = dolfinx.fem.assemble_vector(self.fR).array.copy()  # the form is affine in w
+        A = csr(self.fA)
+        self.A = A
+        self.Aff, self.AfG, self.AGf, self.AGG = (
+            A[self.fr][:, self.fr],
+            A[self.fr][:, self.Gu],
+            A[self.Gu][:, self.fr],
+            A[self.Gu][:, self.Gu],
+        )
+        rhs = -b0[self.fr] - self.AfG @ ug
+        self.lu = LU(self.Aff)
+        if self.frtol is None or exact_solves:
+            x = self.lu(rhs)
+        else:  # inexact: GMRES, preconditioned with factors of an earlier matrix
+            if self.lagLU is None:
+                self.lagLU = (
+                    self.lu
+                    if self.pctype != "ilu"
+                    else spl.spilu(self.Aff.tocsc(), drop_tol=1e-5, fill_factor=20).solve
+                )
+            x0 = self.x_warm if self.start != "cold" and self.x_warm is not None else np.zeros_like(rhs)
+            if self.start == "correction":  # tolerance relative to the initial residual
+                x, its = gmres(lambda y: self.Aff @ y, rhs - self.Aff @ x0, self.frtol, M=self.lagLU)
+                x = x + x0
+            else:
+                x, its = gmres(lambda y: self.Aff @ y, rhs, self.frtol, x0=x0, M=self.lagLU)
+            self.flog.append(its)
+        self.x_warm = x.copy()
+        self.w.x.array[self.fr] = x
+        self.w.x.array[self.Gu] = ug
+        return b0[self.Gu] + self.AGf @ x + self.AGG @ ug
+
+    def solid(self, load, exact_solves=False):
+        r = self.Ms @ (2 / self.dt**2 * (self.ds_n + self.dt * self.ws_n)) - 0.5 * self.Ks @ self.ds_n
+        np.subtract.at(r, self.Gs, load)
+        s = self.solve_solid(r, exact_solves, self.s_warm if self.start != "cold" else None)
+        self.s_warm = s.copy()
+        return s
+
+    def residual(self, ds, exact_solves=False):
+        return ds - self.solid(self.fluid(ds, exact_solves), exact_solves)
+
+    def tangent(self, shape):
+        """Action of DR at the last fluid state. shape: with (exact) or without (quasi) the shape derivatives."""
+        if shape:
+            C = csr(self.fC)
+            Cf, CG = C[self.fr], C[self.Gu]
+
+        def op(z):
+            g = z[self.Gs]
+            ug = g / self.dt
+            rf = self.AfG @ ug
+            l = self.AGG @ ug
+            if shape:
+                dd = self.ext(g)
+                rf += Cf @ dd
+                l += CG @ dd
+            x = -self.lu(rf)
+            l += self.AGf @ x
+            r = np.zeros(self.nS)
+            np.subtract.at(r, self.Gs, l)
+            return z - self.solve_solid(r, True)
+
+        return op
+
+    def begin(self):
+        self.t += self.dt
+        self.pc.value = self.pin if self.t <= self.tp + 1e-12 else 0.0
+        if self.pctype != "first":
+            self.lagLU = None
+        return self.ds_n + self.dt * (1.5 * self.ws_n - 0.5 * self.ws_nm)
+
+    def newton(self, ds, shape, tol=1e-7, maxit=20, gtol=1e-4, damp=1.0, exact_solves=False, gatol=0.0):
+        hist, its = [], []
+        for k in range(maxit + 1):
+            R = self.residual(ds, exact_solves)
+            hist.append(np.abs(R).max())
+            if hist[-1] < tol or k == maxit or not np.isfinite(hist[-1]) or hist[-1] > 1e3:
+                break
+            dz, n = gmres(self.tangent(shape), -R, gtol, atol=gatol)
+            its.append(n)
+            ds = ds + damp * dz
+        return ds, hist, its
+
+    def accept(self, ds):
+        self.fluid(ds, True)
+        self.ws_nm = self.ws_n
+        self.ws_n = 2 / self.dt * (ds - self.ds_n) - self.ws_n
+        self.ds_n = ds.copy()
+        self.un.x.array[:] = self.w.x.array
+        self.dn.x.array[:] = self.d.x.array
+
+    def check(self, ds, eps=1e-6):
+        """Finite-difference check of the exact tangent."""
+        z = np.zeros(self.nS)
+        z[self.sf] = np.random.default_rng(0).standard_normal(len(self.sf)) * 1e-3
+        z = self.solve_solid(self.As @ z, True)
+        self.residual(ds, True)
+        Jz, Jq = self.tangent(True)(z), self.tangent(False)(z)
+        fd = (self.residual(ds + eps * z, True) - self.residual(ds - eps * z, True)) / 2 / eps
+        n = np.linalg.norm
+        return n(Jz - fd) / n(fd), n(Jq - fd) / n(fd)
+
+    def rho(self, ds, k=6):
+        """Largest eigenvalues of I - Jq^{-1} J: the asymptotic contraction of quasi-Newton."""
+        self.residual(ds, True)
+        J, Q = self.tangent(True), self.tangent(False)
+
+        def op(y):
+            z = np.zeros(self.nS)
+            z[self.sf] = y
+            return y - gmres(Q, J(z), 1e-10)[0][self.sf]
+
+        A = spl.LinearOperator((len(self.sf),) * 2, matvec=op, dtype=float)
+        e = spl.eigs(A, k=k, tol=1e-3, return_eigenvectors=False)
+        return e[np.argsort(-abs(e))]
+
+
+def trace(P, nq, ne, want_rho=False):
+    """March to step 3 with accurate exact Newton, then run both methods without a stopping test."""
+    out = {}
+    for n in range(3):
+        g = P.begin()
+        if n == 2:
+            for name, shape, k in (("exact", True, ne), ("quasi", False, nq)):
+                P.x_warm = P.s_warm = None
+                P.flog = []
+                _, h, its = P.newton(g, shape, tol=0, maxit=k)
+                out[name] = h
+                out[name + "_gmres"] = its
+                out[name + "_fluid_its"] = P.flog
+        if n < 2 or want_rho:
+            d = P.newton(g, True, tol=1e-12, maxit=10, exact_solves=True, gtol=1e-6)[0]
+            if n == 2:
+                out["fd_check"] = P.check(d)
+                out["rho"] = [abs(x) for x in P.rho(d)]
+            P.accept(d)
+    return out
+
+
+def march(P, steps, exact, maxit=25):
+    """Newton iterations per time step at tolerance 1e-7 (negative: not converged)."""
+    its = []
+    for _ in range(steps):
+        d, h, _ = P.newton(P.begin(), exact, maxit=maxit)
+        P.accept(d)
+        its.append(len(h) - 1 if h[-1] < 1e-7 else -maxit)
+    return {"iterations": its}
+
+
+def plot(files, labels, output):
+    import matplotlib.pyplot as plt
+
+    fig, axs = plt.subplots(
+        1, len(files), figsize=(4.2 * len(files), 3.4), sharey=True, layout="constrained", squeeze=False
+    )
+    for ax, f, lab in zip(axs[0], files, labels):
+        o = json.load(open(f))["result"]
+        ax.axhspan(1.7e-7, 6e-7, color="0.88", label="paper's quasi-Newton band")
+        ax.axhline(1e-7, color="0.5", lw=0.8, ls=":")
+        ax.semilogy(o["quasi"], color="#1b7f5c", lw=1.3, label="quasi-Newton")
+        ax.semilogy(o["exact"][:4], color="#c0392b", marker="o", ms=3, lw=1.3, label="exact Newton")
+        ax.set(title=lab, xlabel="Newton iteration", ylim=(1e-10, 1e-1), xlim=(-2, 100))
+    axs[0, 0].set_ylabel("max |R(d)| (cm)")
+    axs[0, 0].legend(fontsize=8, loc="upper right")
+    fig.savefig(output, dpi=160)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("mode", choices=["trace", "march", "plot"])
+    ap.add_argument("output")
+    ap.add_argument("files", nargs="*")
+    ap.add_argument("--labels", nargs="*")
+    ap.add_argument("--dt", type=float, default=1e-3)
+    ap.add_argument("--pin", type=float, default=PIN)
+    ap.add_argument("--fluid-rtol", type=float, help="default: direct solves")
+    ap.add_argument("--solid-rtol", type=float, help="default: direct solves")
+    ap.add_argument(
+        "--start",
+        choices=["cold", "warm", "correction"],
+        default="cold",
+        help="inner initial guess: zero, previous solution, or that with the tolerance relative to the initial residual",
+    )
+    ap.add_argument(
+        "--pc",
+        choices=["step", "first", "ilu"],
+        default="step",
+        help="fluid preconditioner: LU of the step's or the run's first matrix, or an ILU of the step's first",
+    )
+    ap.add_argument("--nq", type=int, default=100)
+    ap.add_argument("--ne", type=int, default=8)
+    ap.add_argument("--rho", action="store_true")
+    ap.add_argument("--steps", type=int, default=10)
+    ap.add_argument("--exact", action="store_true")
+    ap.add_argument("--nc", type=int, default=20)
+    ap.add_argument("--nz", type=int, default=20)
+    a = ap.parse_args()
+    if a.mode == "plot":
+        plot(a.files, a.labels or a.files, a.output)
+    else:
+        P = FSI(
+            a.dt, pin=a.pin, fluid_rtol=a.fluid_rtol, solid_rtol=a.solid_rtol, start=a.start, pc=a.pc, nc=a.nc, nz=a.nz
+        )
+        res = trace(P, a.nq, a.ne, a.rho) if a.mode == "trace" else march(P, a.steps, a.exact)
+        json.dump({"options": vars(a), "result": res}, open(a.output, "w"), default=float)
+        print(json.dumps(res, default=float))
