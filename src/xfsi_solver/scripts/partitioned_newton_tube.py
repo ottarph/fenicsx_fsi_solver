@@ -4,6 +4,8 @@ M. A. Fernandez and M. Moubachir, "A Newton method using exact Jacobians for sol
 RR-5085 (2004), solve R(d) = d - S(F(d)) = 0 for the solid displacement d. F is the ALE fluid solver (P1-bubble/P1,
 implicit Euler, semi-implicit convection, so linear in (u, p)) and S the solid solver (linear elasticity, P1, midpoint
 rule). The tangent problem is solved with GMRES. "exact" keeps the shape derivatives of the fluid, "quasi" drops them.
+"interface" is not in the paper: it keeps the shape derivatives with respect to the wall nodes and drops those through
+the interior mesh, so its tangent needs no mesh solve.
 With dt = 1e-3 s their quasi-Newton residual stagnates at 2e-7 to 6e-7 in the third time step (figures 11 and 12).
 
 This script reproduces the algorithm with inner solvers of adjustable accuracy. With accurate inner solves quasi-Newton
@@ -11,8 +13,8 @@ converges linearly. It stagnates when the fluid solver starts from its previous 
 against the right-hand side: once Newton's updates are small the old solution passes the test, the solver does no
 iteration, and R(d) is evaluated with a stale fluid state. Serial, CGS units.
 
-Modes: "trace" runs step 3 without a stopping test, "march" counts the iterations per step at the paper's tolerance
-1e-7, "plot" draws the traces of the given JSON files.
+Modes: "trace" runs step 3 with each tangent without a stopping test, "march" counts the iterations per step at the
+paper's tolerance 1e-7, "plot" draws the traces of the given JSON files.
 
     python partitioned_newton_tube.py trace out.json --fluid-rtol 1e-6 --start warm --pc first
 """
@@ -35,6 +37,8 @@ from scipy.spatial import cKDTree
 
 RHO, MU, RHOS, E, NU = 1.0, 0.003, 1.2, 3e6, 0.3
 R0, L, H, PIN, TPULSE = 0.5, 5.0, 0.1, 1.3332e4, 3e-3
+
+TANGENTS = ("exact", "quasi", "interface")
 
 
 def make_mesh(nc=20, nz=20):
@@ -107,12 +111,16 @@ class Shell:
     apply = mult
 
 
+class KrylovError(RuntimeError):
+    """An inner iterative solve did not converge."""
+
+
 def krylov(A, b, rtol, x0=None, atol=0.0, M=None, method="gmres", maxit=200):
     """Solve A x = b with a PETSc KSP; returns the solution and the number of iterations.
 
     A is a PETSc matrix or a function, M a function that applies the preconditioner, the name of a PETSc one, or None.
-    GMRES is preconditioned from the right and not restarted. The true residual is tested, ||r|| <= max(rtol ||b||, atol),
-    also with an initial guess x0: this is PETSc's default, and the solver does no iteration if x0 passes the test.
+    GMRES is preconditioned from the right and not restarted. The true residual is tested, ||r|| <= max(rtol ||b||,
+    atol), also with an initial guess x0: this is PETSc's default, and the solver does no iteration if x0 passes.
     """
     shell = None
     if not isinstance(A, PETSc.Mat):
@@ -126,7 +134,6 @@ def krylov(A, b, rtol, x0=None, atol=0.0, M=None, method="gmres", maxit=200):
         k.setPCSide(PETSc.PC.Side.RIGHT)
     k.setNormType(PETSc.KSP.NormType.UNPRECONDITIONED)
     k.setTolerances(rtol=rtol, atol=atol, max_it=maxit)
-    k.setErrorIfNotConverged(True)
     if callable(M):
         k.getPC().setType("python")
         k.getPC().setPythonContext(Shell(M))
@@ -138,6 +145,8 @@ def krylov(A, b, rtol, x0=None, atol=0.0, M=None, method="gmres", maxit=200):
         x.array[:] = x0
         k.setInitialGuessNonzero(True)
     k.solve(rhs, x)
+    if k.getConvergedReason() < 0:
+        raise KrylovError(f"{method} did not converge, PETSc reason {k.getConvergedReason()}")
     out = x.array_r.copy(), k.getIterationNumber()
     for o in (k, x, rhs, shell):
         if o is not None:
@@ -300,10 +309,17 @@ class FSI:
     def residual(self, ds, exact_solves=False):
         return ds - self.solid(self.fluid(ds, exact_solves), exact_solves)
 
-    def tangent(self, shape):
-        """Action of DR at the last fluid state. shape: with (exact) or without (quasi) the shape derivatives."""
-        if shape:
+    def tangent(self, kind):
+        """Action of DR at the last fluid state.
+
+        kind: "exact" (all shape derivatives), "interface" (those of the wall nodes only) or "quasi" (none).
+        """
+        if kind not in TANGENTS:
+            raise ValueError(f"unknown tangent {kind!r}, choose from {TANGENTS}")
+        if kind != "quasi":
             C = csr(self.fC)
+            if kind == "interface":
+                C = C[:, self.Gd]
             Cf, CG = C[self.fr], C[self.Gu]
 
         def op(z):
@@ -311,8 +327,8 @@ class FSI:
             ug = g / self.dt
             rf = self.AfG @ ug
             l = self.AGG @ ug
-            if shape:
-                dd = self.ext(g)
+            if kind != "quasi":
+                dd = self.ext(g) if kind == "exact" else g  # mesh displacement caused by the wall displacement g
                 rf += Cf @ dd
                 l += CG @ dd
             x = -self.lu(rf)
@@ -330,14 +346,14 @@ class FSI:
             self.lagLU = None
         return self.ds_n + self.dt * (1.5 * self.ws_n - 0.5 * self.ws_nm)
 
-    def newton(self, ds, shape, tol=1e-7, maxit=20, gtol=1e-4, damp=1.0, exact_solves=False, gatol=0.0):
+    def newton(self, ds, kind, tol=1e-7, maxit=20, gtol=1e-4, damp=1.0, exact_solves=False, gatol=0.0):
         hist, its = [], []
         for k in range(maxit + 1):
             R = self.residual(ds, exact_solves)
             hist.append(np.abs(R).max())
             if hist[-1] < tol or k == maxit or not np.isfinite(hist[-1]) or hist[-1] > 1e3:
                 break
-            dz, n = krylov(self.tangent(shape), -R, gtol, atol=gatol)
+            dz, n = krylov(self.tangent(kind), -R, gtol, atol=gatol)
             its.append(n)
             ds = ds + damp * dz
         return ds, hist, its
@@ -353,30 +369,30 @@ class FSI:
     def check(self, ds, eps=1e-4):
         """Compare the tangents at ds with a central finite difference of the residual, in one random direction.
 
-        Returns the relative differences (exact, quasi). The exact one falls as eps^2 until roundoff takes over, which
-        grows as 1/eps; the smallest differences are at eps of about 1e-3 to 1e-4. The quasi one does not go to zero: it
-        is the size of the neglected shape derivatives in this direction.
+        Returns the relative differences by tangent. The exact one falls as eps^2 until roundoff takes over, which
+        grows as 1/eps; the smallest differences are at eps of about 1e-3 to 1e-4. The others do not go to zero: they
+        are the size of the neglected shape derivatives in this direction.
         """
         # random nodal displacement (cm) of the free solid nodes; the clamped ends stay zero
         z = np.zeros(self.nS)
         z[self.sf] = np.random.default_rng(0).standard_normal(len(self.sf)) * 1e-3
         # called for its side effect: assembles and factors the fluid problem at ds, which the tangents are taken at
         self.residual(ds, True)
-        # apply both tangents before the residuals below, which move that fluid state to ds +- eps z
-        Jz, Jq = self.tangent(True)(z), self.tangent(False)(z)
+        # apply the tangents before the residuals below, which move that fluid state to ds +- eps z
+        Jz = {kind: self.tangent(kind)(z) for kind in TANGENTS}
         fd = (self.residual(ds + eps * z, True) - self.residual(ds - eps * z, True)) / 2 / eps
         n = np.linalg.norm
-        return n(Jz - fd) / n(fd), n(Jq - fd) / n(fd)
+        return {kind: n(Jz[kind] - fd) / n(fd) for kind in TANGENTS}
 
-    def rho(self, ds, k=6):
-        """Largest eigenvalues of I - Jq^{-1} J: the asymptotic contraction of quasi-Newton."""
+    def rho(self, ds, kind="quasi", k=6):
+        """Largest eigenvalues of I - B^{-1} J, B the tangent of the given kind: its asymptotic contraction."""
         self.residual(ds, True)
-        J, Q = self.tangent(True), self.tangent(False)
+        J, B = self.tangent("exact"), self.tangent(kind)
 
         def op(y):
             z = np.zeros(self.nS)
             z[self.sf] = y
-            return y - krylov(Q, J(z), 1e-10)[0][self.sf]
+            return y - krylov(B, J(z), 1e-10)[0][self.sf]
 
         A = spl.LinearOperator((len(self.sf),) * 2, matvec=op, dtype=float)
         e = spl.eigs(A, k=k, tol=1e-3, return_eigenvectors=False)
@@ -384,34 +400,40 @@ class FSI:
 
 
 def trace(P, nq, ne, want_rho=False):
-    """March to step 3 with accurate exact Newton, then run both methods without a stopping test."""
+    """March to step 3 with accurate exact Newton, then run the methods without a stopping test."""
     out = {}
     for n in range(3):
         g = P.begin()
         if n == 2:
-            for name, shape, k in (("exact", True, ne), ("quasi", False, nq)):
+            for kind, k in (("exact", ne), ("quasi", nq), ("interface", nq)):
                 P.x_warm = P.s_warm = None
                 P.flog = []
-                _, h, its = P.newton(g, shape, tol=0, maxit=k)
-                out[name] = h
-                out[name + "_gmres"] = its
-                out[name + "_fluid_its"] = P.flog
+                _, h, its = P.newton(g, kind, tol=0, maxit=k)
+                out[kind] = h
+                out[kind + "_gmres"] = its
+                out[kind + "_fluid_its"] = P.flog
         if n < 2 or want_rho:
-            d = P.newton(g, True, tol=1e-12, maxit=10, exact_solves=True, gtol=1e-6)[0]
+            d = P.newton(g, "exact", tol=1e-12, maxit=10, exact_solves=True, gtol=1e-6)[0]
             if n == 2:
                 out["fd_check"] = P.check(d)
-                out["rho"] = [abs(x) for x in P.rho(d)]
+                out["rho"] = {kind: [abs(x) for x in P.rho(d, kind)] for kind in ("quasi", "interface")}
             P.accept(d)
     return out
 
 
-def march(P, steps, exact, maxit=25):
-    """Newton iterations per time step at tolerance 1e-7 (negative: not converged)."""
+def march(P, steps, kind, maxit=25):
+    """Newton iterations per time step at tolerance 1e-7; stops after a step that fails, which is recorded as -maxit."""
     its = []
     for _ in range(steps):
-        d, h, _ = P.newton(P.begin(), exact, maxit=maxit)
+        try:
+            d, h, _ = P.newton(P.begin(), kind, maxit=maxit)
+        except KrylovError:
+            h = [np.inf]
+        if not h[-1] < 1e-7:
+            its.append(-maxit)
+            break
         P.accept(d)
-        its.append(len(h) - 1 if h[-1] < 1e-7 else -maxit)
+        its.append(len(h) - 1)
     return {"iterations": its}
 
 
@@ -426,6 +448,8 @@ def plot(files, labels, output):
         ax.axhspan(1.7e-7, 6e-7, color="0.88", label="paper's quasi-Newton band")
         ax.axhline(1e-7, color="0.5", lw=0.8, ls=":")
         ax.semilogy(o["quasi"], color="#1b7f5c", lw=1.3, label="quasi-Newton")
+        if "interface" in o:
+            ax.semilogy(o["interface"], color="#2c6fbb", lw=1.3, label="interface shape derivatives")
         ax.semilogy(o["exact"][:4], color="#c0392b", marker="o", ms=3, lw=1.3, label="exact Newton")
         ax.set(title=lab, xlabel="Newton iteration", ylim=(1e-10, 1e-1), xlim=(-2, 100))
     axs[0, 0].set_ylabel("max |R(d)| (cm)")
@@ -459,7 +483,7 @@ if __name__ == "__main__":
     ap.add_argument("--ne", type=int, default=8)
     ap.add_argument("--rho", action="store_true")
     ap.add_argument("--steps", type=int, default=10)
-    ap.add_argument("--exact", action="store_true")
+    ap.add_argument("--tangent", choices=TANGENTS, default="quasi", help="tangent of the march mode")
     ap.add_argument("--nc", type=int, default=20)
     ap.add_argument("--nz", type=int, default=20)
     a = ap.parse_args()
@@ -469,6 +493,6 @@ if __name__ == "__main__":
         P = FSI(
             a.dt, pin=a.pin, fluid_rtol=a.fluid_rtol, solid_rtol=a.solid_rtol, start=a.start, pc=a.pc, nc=a.nc, nz=a.nz
         )
-        res = trace(P, a.nq, a.ne, a.rho) if a.mode == "trace" else march(P, a.steps, a.exact)
+        res = trace(P, a.nq, a.ne, a.rho) if a.mode == "trace" else march(P, a.steps, a.tangent)
         json.dump({"options": vars(a), "result": res}, open(a.output, "w"), default=float)
         print(json.dumps(res, default=float))
