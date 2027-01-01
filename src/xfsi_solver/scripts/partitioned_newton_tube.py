@@ -95,33 +95,54 @@ class LU:
         return self.x.array.copy()
 
 
-def gmres(op, b, rtol, maxit=200, x0=None, atol=0.0, M=lambda r: r):
-    """Right-preconditioned GMRES, full (no restart); stops at ||r|| <= max(rtol ||b||, atol)."""
-    x0 = np.zeros_like(b) if x0 is None else x0
-    r = b - op(x0) if x0.any() else b.copy()
-    tol = max(rtol * np.linalg.norm(b), atol)
-    be = np.linalg.norm(r)
-    if be <= tol:
-        return x0.copy(), 0
-    V = [r / be]
-    Z = []
-    Hh = np.zeros((maxit + 1, maxit))
-    for j in range(maxit):
-        Z.append(M(V[j]))
-        w = op(Z[j])
-        for _ in range(2):
-            for i in range(j + 1):
-                h = V[i] @ w
-                Hh[i, j] += h
-                w -= h * V[i]
-        Hh[j + 1, j] = np.linalg.norm(w)
-        e = np.zeros(j + 2)
-        e[0] = be
-        y, *_ = np.linalg.lstsq(Hh[: j + 2, : j + 1], e, rcond=None)
-        if np.linalg.norm(e - Hh[: j + 2, : j + 1] @ y) <= tol or Hh[j + 1, j] < 1e-14 * be:
-            break
-        V.append(w / Hh[j + 1, j])
-    return x0 + sum(c * z for c, z in zip(y, Z)), j + 1
+class Shell:
+    """Python context that applies a function as a PETSc matrix (mult) or preconditioner (apply)."""
+
+    def __init__(self, f):
+        self.f = f
+
+    def mult(self, _, x, y):
+        y.array[:] = self.f(x.array_r.copy())
+
+    apply = mult
+
+
+def krylov(A, b, rtol, x0=None, atol=0.0, M=None, method="gmres", maxit=200):
+    """Solve A x = b with a PETSc KSP; returns the solution and the number of iterations.
+
+    A is a PETSc matrix or a function, M a function that applies the preconditioner, the name of a PETSc one, or None.
+    GMRES is preconditioned from the right and not restarted. The true residual is tested, ||r|| <= max(rtol ||b||, atol),
+    also with an initial guess x0: this is PETSc's default, and the solver does no iteration if x0 passes the test.
+    """
+    shell = None
+    if not isinstance(A, PETSc.Mat):
+        A = shell = PETSc.Mat().createPython((len(b), len(b)), Shell(A), comm=PETSc.COMM_SELF)
+        A.setUp()
+    k = PETSc.KSP().create(PETSc.COMM_SELF)
+    k.setOperators(A)
+    k.setType(method)
+    if method == "gmres":
+        k.setGMRESRestart(maxit)
+        k.setPCSide(PETSc.PC.Side.RIGHT)
+    k.setNormType(PETSc.KSP.NormType.UNPRECONDITIONED)
+    k.setTolerances(rtol=rtol, atol=atol, max_it=maxit)
+    k.setErrorIfNotConverged(True)
+    if callable(M):
+        k.getPC().setType("python")
+        k.getPC().setPythonContext(Shell(M))
+    else:
+        k.getPC().setType(M or "none")
+    x, rhs = A.createVecs()
+    rhs.array[:] = b
+    if x0 is not None:
+        x.array[:] = x0
+        k.setInitialGuessNonzero(True)
+    k.solve(rhs, x)
+    out = x.array_r.copy(), k.getIterationNumber()
+    for o in (k, x, rhs, shell):
+        if o is not None:
+            o.destroy()
+    return out
 
 
 class FSI:
@@ -205,7 +226,6 @@ class FSI:
         self.As = 2 / dt**2 * self.Ms + 0.5 * self.Ks
         self.Asf = self.As[self.sf][:, self.sf].tocsr()
         self.Aslu = LU(self.Asf)
-        self.sdiag = 1 / self.Asf.diagonal()
         self.ds_n = np.zeros(self.nS)
         self.ws_n = np.zeros(self.nS)
         self.ws_nm = np.zeros(self.nS)
@@ -228,23 +248,8 @@ class FSI:
         if exact or self.srtol is None:
             x[self.sf] = self.Aslu(rhs[self.sf])
         else:
-            b = rhs[self.sf]
-            x0 = warm[self.sf] if warm is not None else np.zeros(len(b))
-            r = b - self.Asf @ x0
-            tol = self.srtol * np.linalg.norm(b)
-            z = self.sdiag * r
-            p = z.copy()
-            rz = r @ z
-            while np.linalg.norm(r) > tol:
-                Ap = self.Asf @ p
-                al = rz / (p @ Ap)
-                x0 = x0 + al * p
-                r = r - al * Ap
-                z = self.sdiag * r
-                rn = r @ z
-                p = z + rn / rz * p
-                rz = rn
-            x[self.sf] = x0
+            x0 = warm[self.sf] if warm is not None else None
+            x[self.sf] = krylov(self.Aslu.M, rhs[self.sf], self.srtol, x0=x0, M="jacobi", method="cg", maxit=10000)[0]
         return x
 
     def fluid(self, ds, exact_solves=False):
@@ -275,10 +280,10 @@ class FSI:
                 )
             x0 = self.x_warm if self.start != "cold" and self.x_warm is not None else np.zeros_like(rhs)
             if self.start == "correction":  # tolerance relative to the initial residual
-                x, its = gmres(lambda y: self.Aff @ y, rhs - self.Aff @ x0, self.frtol, M=self.lagLU)
+                x, its = krylov(self.lu.M, rhs - self.Aff @ x0, self.frtol, M=self.lagLU)
                 x = x + x0
             else:
-                x, its = gmres(lambda y: self.Aff @ y, rhs, self.frtol, x0=x0, M=self.lagLU)
+                x, its = krylov(self.lu.M, rhs, self.frtol, x0=x0, M=self.lagLU)
             self.flog.append(its)
         self.x_warm = x.copy()
         self.w.x.array[self.fr] = x
@@ -332,7 +337,7 @@ class FSI:
             hist.append(np.abs(R).max())
             if hist[-1] < tol or k == maxit or not np.isfinite(hist[-1]) or hist[-1] > 1e3:
                 break
-            dz, n = gmres(self.tangent(shape), -R, gtol, atol=gatol)
+            dz, n = krylov(self.tangent(shape), -R, gtol, atol=gatol)
             its.append(n)
             ds = ds + damp * dz
         return ds, hist, its
@@ -364,7 +369,7 @@ class FSI:
         def op(y):
             z = np.zeros(self.nS)
             z[self.sf] = y
-            return y - gmres(Q, J(z), 1e-10)[0][self.sf]
+            return y - krylov(Q, J(z), 1e-10)[0][self.sf]
 
         A = spl.LinearOperator((len(self.sf),) * 2, matvec=op, dtype=float)
         e = spl.eigs(A, k=k, tol=1e-3, return_eigenvectors=False)
