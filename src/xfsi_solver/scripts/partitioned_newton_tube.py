@@ -350,12 +350,19 @@ class FSI:
         self.un.x.array[:] = self.w.x.array
         self.dn.x.array[:] = self.d.x.array
 
-    def check(self, ds, eps=1e-6):
-        """Finite-difference check of the exact tangent."""
+    def check(self, ds, eps=1e-4):
+        """Compare the tangents at ds with a central finite difference of the residual, in one random direction.
+
+        Returns the relative differences (exact, quasi). The exact one falls as eps^2 until roundoff takes over, which
+        grows as 1/eps; the smallest differences are at eps of about 1e-3 to 1e-4. The quasi one does not go to zero: it
+        is the size of the neglected shape derivatives in this direction.
+        """
+        # random nodal displacement (cm) of the free solid nodes; the clamped ends stay zero
         z = np.zeros(self.nS)
         z[self.sf] = np.random.default_rng(0).standard_normal(len(self.sf)) * 1e-3
-        z = self.solve_solid(self.As @ z, True)
+        # called for its side effect: assembles and factors the fluid problem at ds, which the tangents are taken at
         self.residual(ds, True)
+        # apply both tangents before the residuals below, which move that fluid state to ds +- eps z
         Jz, Jq = self.tangent(True)(z), self.tangent(False)(z)
         fd = (self.residual(ds + eps * z, True) - self.residual(ds - eps * z, True)) / 2 / eps
         n = np.linalg.norm
