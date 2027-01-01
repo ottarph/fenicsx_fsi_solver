@@ -155,7 +155,18 @@ def krylov(A, b, rtol, x0=None, atol=0.0, M=None, method="gmres", maxit=200):
 
 
 class FSI:
-    def __init__(self, dt, pin=PIN, fluid_rtol=None, solid_rtol=None, start="cold", pc="step", tp=TPULSE, **mesh):
+    def __init__(
+        self,
+        dt,
+        pin=PIN,
+        fluid_rtol=None,
+        solid_rtol=None,
+        start="cold",
+        pc="step",
+        tp=TPULSE,
+        interface_degree=2,
+        **mesh,
+    ):
         self.pctype, self.tp = pc, tp
         self.dt, self.pin, self.frtol, self.srtol, self.start = dt, pin, fluid_rtol, solid_rtol, start
         mf, ms = make_mesh(**mesh)
@@ -183,12 +194,13 @@ class FSI:
         ft = dolfinx.mesh.meshtags(mf, 2, np.sort(inl), np.ones(len(inl), np.int32))
         ds = ufl.Measure("ds", mf, subdomain_data=ft)
         n = ufl.FacetNormal(mf)
-        Rf = (
+        integrand = (
             RHO / dtc * ufl.inner(J * u - Jn * un, v)
             + RHO * J * ufl.inner(G(u) * beta + u * ufl.tr(G(beta)), v)
             + J * ufl.inner(sig, G(v))
             - J * q * ufl.tr(G(u))
-        ) * dx + self.pc * ufl.inner(n, v) * ds(1)
+        )
+        Rf = integrand * dx + self.pc * ufl.inner(n, v) * ds(1)
         fm = dolfinx.fem.form
         self.fR, self.fA, self.fC = fm(Rf), fm(ufl.derivative(Rf, self.w)), fm(ufl.derivative(Rf, self.d))
         # numbering: velocity vertex dofs, matched by coordinates to the P1 spaces
@@ -213,6 +225,12 @@ class FSI:
         self.Gd = (3 * wall[:, None] + np.arange(3)).ravel()
         self.Gs = (3 * js[:, None] + np.arange(3)).ravel()
         self.fr = np.setdiff1d(np.arange(nW), self.Gu)
+        # shape derivatives with respect to the wall nodes: nonzero only in cells with a vertex on the wall
+        # a low quadrature degree is enough: it changes the tangent and so Newton's rate, not the converged solution
+        near = np.where(np.isin(D.dofmap.list, wall).any(axis=1))[0].astype(np.int32)
+        ct = dolfinx.mesh.meshtags(mf, 3, near, np.ones(len(near), np.int32))
+        dxi = ufl.Measure("dx", mf, subdomain_data=ct, metadata={"quadrature_degree": interface_degree})
+        self.fCi = fm(ufl.derivative(integrand * dxi(1), self.d))
         # harmonic extension (zero on inlet and outlet)
         tr, te = ufl.TrialFunction(D), ufl.TestFunction(D)
         K = csr(fm(ufl.inner(ufl.grad(tr), ufl.grad(te)) * ufl.dx))
@@ -317,9 +335,7 @@ class FSI:
         if kind not in TANGENTS:
             raise ValueError(f"unknown tangent {kind!r}, choose from {TANGENTS}")
         if kind != "quasi":
-            C = csr(self.fC)
-            if kind == "interface":
-                C = C[:, self.Gd]
+            C = csr(self.fC) if kind == "exact" else csr(self.fCi)[:, self.Gd]
             Cf, CG = C[self.fr], C[self.Gu]
 
         def op(z):
@@ -479,6 +495,9 @@ if __name__ == "__main__":
         default="step",
         help="fluid preconditioner: LU of the step's or the run's first matrix, or an ILU of the step's first",
     )
+    ap.add_argument(
+        "--interface-degree", type=int, default=2, help="quadrature degree of the interface tangent's shape derivatives"
+    )
     ap.add_argument("--nq", type=int, default=100)
     ap.add_argument("--ne", type=int, default=8)
     ap.add_argument("--rho", action="store_true")
@@ -491,7 +510,15 @@ if __name__ == "__main__":
         plot(a.files, a.labels or a.files, a.output)
     else:
         P = FSI(
-            a.dt, pin=a.pin, fluid_rtol=a.fluid_rtol, solid_rtol=a.solid_rtol, start=a.start, pc=a.pc, nc=a.nc, nz=a.nz
+            a.dt,
+            pin=a.pin,
+            fluid_rtol=a.fluid_rtol,
+            solid_rtol=a.solid_rtol,
+            start=a.start,
+            pc=a.pc,
+            interface_degree=a.interface_degree,
+            nc=a.nc,
+            nz=a.nz,
         )
         res = trace(P, a.nq, a.ne, a.rho) if a.mode == "trace" else march(P, a.steps, a.tangent)
         json.dump({"options": vars(a), "result": res}, open(a.output, "w"), default=float)
