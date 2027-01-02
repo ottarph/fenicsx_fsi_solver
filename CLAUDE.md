@@ -66,7 +66,8 @@ conda run --no-capture-output -n fenicsx-env .venv/bin/python -m pytest
   (Newton on (v, p) only, on the core). All define the pressure on a fluid submesh; the old `diffmesh` suffix for
   that was dropped.
 - `component_benchmarks/` runs and compares the CSM, CFD and FSI tests of Turek & Hron (2006) and Turek et al.
-  (2010), and `taylor_green_ale.py`, the moving-domain Taylor-Green verification of `FSIForms`.
+  (2010), and holds `taylor_green_ale.py`, the moving-domain Taylor-Green verification of `FSIForms`, and
+  `balaban_blood_vessel.py`, the 2D blood vessel of Balaban's thesis (2012) with several approximate Jacobians.
 - `research/` holds tools that are not solver options (e.g. the exact Jacobian through the mesh motion).
 
 # Solver outputs and restarts
